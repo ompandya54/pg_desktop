@@ -1,0 +1,215 @@
+# Deep Phase-Wise Implementation Plan: Receipt Print Desktop App (v1)
+
+**Target Stack:** Tauri v2 + Rust + TypeScript + React + SQLite (`rusqlite`) + Firebase JS SDK (optional analytics/remote config; **no login/cloud sync in v1**)  
+**Platforms:** macOS (`.app` / `.dmg`) & Windows (`.exe` / `.msi`)  
+**Scope Note:** **No Login / Authentication in v1.** All v1 data is offline-first in local SQLite (`rusqlite`). Login, multi-device cloud sync, and account-tied subscriptions are deferred to **v2**.
+
+---
+
+## 1. Architecture & Project Structure
+
+```text
+receipt-print-desktop/
+├── src-tauri/                  # Rust Backend
+│   ├── src/
+│   │   ├── main.rs             # Tauri entry point
+│   │   ├── lib.rs              # Plugin & command registration
+│   │   ├── error.rs            # Unified AppError enum (thiserror + Serialize)
+│   │   ├── db/
+│   │   │   ├── mod.rs          # SQLite connection pool, pragmas (WAL, FK), migrations
+│   │   │   ├── products.rs     # Product & StockMovement queries
+│   │   │   ├── sales.rs        # SalesRecord & Bill queries (transactional)
+│   │   │   └── shop.rs         # ShopProfile & app settings
+│   │   ├── printer/
+│   │   │   ├── mod.rs          # Printer trait & discovery
+│   │   │   ├── escpos.rs       # ESC/POS command builder & logo rasterizer
+│   │   │   ├── tcp.rs          # LAN/Network printer (port 9100, timeout, retry)
+│   │   │   ├── serial.rs       # USB-to-Serial / COM port printer
+│   │   │   └── os_print.rs     # OS print spooler fallback (PDF/CUPS/Windows)
+│   │   ├── export/
+│   │   │   ├── pdf.rs          # Receipt & report PDF generation
+│   │   │   └── excel_csv.rs    # Product & sales Excel/CSV import/export
+│   │   └── commands/           # Tauri IPC commands exposed to React
+│   └── Cargo.toml
+├── src/                        # React + TypeScript Frontend
+│   ├── app/                    # App shell, routing, ErrorBoundary, keyboard shortcuts
+│   ├── stores/                 # redux toolkit in react (mirrors Flutter Providers)
+│   │   ├── useBillStore.ts     # Mirrors BillProvider
+│   │   ├── useProductStore.ts  # Mirrors ProductProvider
+│   │   ├── useSalesStore.ts    # Mirrors SalesProvider
+│   │   ├── useShopStore.ts     # Mirrors ShopProvider
+│   │   ├── usePrinterStore.ts  # Mirrors PrinterProvider
+│   │   └── useThemeStore.ts    # Mirrors ThemeProvider
+│   ├── components/             # Reusable UI (BillPreview, BarcodeListener, Modals, Toasts)
+│   ├── pages/                  # Desktop views (BillingPOS, Inventory, Sales, Settings)
+│   ├── services/               # Tauri IPC wrappers, currency/locale utils
+│   └── types/                  # TypeScript interfaces mirroring lib/models/*
+└── package.json
+```
+
+---
+
+## 2. Coding, UI/UX & Engineering Principles
+1. **Offline-First & Zero-Lag:** Every billing action (add item, scan barcode, print receipt) reads/writes to local SQLite (`rusqlite`) without waiting on network.
+2. **Keyboard-First POS UX:**
+   - `F1` / `Cmd+K` / `Ctrl+K`: Focus product search / SKU lookup.
+   - `Enter`: Add selected product or confirm dialog.
+   - `Cmd+P` / `Ctrl+P`: Print current bill.
+   - `Esc`: Close active modal/drawer.
+   - Global **Hardware Barcode Scanner Listener**: Captures rapid keystrokes (<50ms between keys) ending with `Enter` even when search isn't focused.
+3. **Desktop-Native Layout:**
+   - Persistent left sidebar navigation (replacing mobile `AppDrawer`) + split-pane Billing POS screen (Left: Product Grid/Search; Right: Live `BillPreview` + Checkout/Print).
+   - Minimum window size: `1024x700` to prevent layout breakage.
+4. **Clean Separation of Concerns:**
+   - Rust handles **SQLite, File I/O, ESC/POS bytes, TCP/Serial printing, CSV/Excel**.
+   - React/TS handles **UI, state, keyboard shortcuts, and charting**.
+5. **Simple, Premium, Non-AI-Generated UI/UX:**
+   - **No generic AI tropes:** Avoid flashy gradients, excessive glassmorphism, neon glows, oversized hero cards, or unnecessary animations.
+   - **Restrained Palette & Typography:** Use `Inter` font (matching `assets/fonts/inter/`), crisp neutral surfaces (`#FFFFFF` / `#F8FAFC` in light mode, `#0F172A` / `#1E293B` in dark mode), 1px subtle borders, and a single disciplined accent color for primary actions (Print / Checkout).
+   - **High-Signal Density:** Clean, tabular numbers (`tabular-nums`) for all prices, quantities, and receipt totals; compact, scannable rows; generous whitespace around key totals so the cashier can read them in <1 second.
+6. **Production Engineering Standards (Architecture, Error Management & Logging):**
+   - **Typed Error Boundary (Rust ↔ React):** Unified `AppError` enum in Rust (`thiserror`) serialized as `{ code, message, details }` to React—never raw stack traces or silent failures.
+   - **Frontend Error Handling:** Global React `ErrorBoundary` + centralized toast/banner handler for IPC failures, printer timeouts, and validation errors.
+   - **Structured Logging:** `tracing` / `tauri-plugin-log` writing rotating log files to the OS app-data directory.
+   - **Data Integrity & Validation:** Wrap multi-step DB writes (e.g., `create_sale` + `stock_movements` + stock decrement) in SQLite transactions (`rusqlite::Transaction`).
+   - **Automated Testing:** Unit tests in Rust (`cargo test`) and React/TS (`vitest`).
+
+---
+
+## Phase 1: Project Initialization, Error Layer & Local SQLite (`rusqlite`)
+**Goal:** Set up Tauri v2 + React + TypeScript + Tailwind CSS, unified error handling, and migrate all local data models from `lib/models/` into SQLite.
+
+### Detailed Steps & Scenarios:
+1. **Scaffold Tauri v2 Project:**
+   - Initialize with React + TypeScript + Vite + Tailwind CSS + Zustand.
+   - Add Rust crates: `rusqlite` (`bundled`), `serde`, `serde_json`, `chrono`, `uuid`, `thiserror`, `tracing`.
+   - Add Tauri plugins: `tauri-plugin-dialog`, `tauri-plugin-fs`, `tauri-plugin-shell`, `tauri-plugin-log`.
+2. **Database Setup & Pragmas (`src-tauri/src/db/mod.rs`):**
+   - Store DB in OS app-data directory (`app.path().app_data_dir()`).
+   - Enable `PRAGMA journal_mode = WAL;` (faster concurrent reads/writes) and `PRAGMA foreign_keys = ON;`.
+   - Implement versioned SQL migrations (`schema_version` table) so future v2 updates never corrupt v1 data.
+3. **SQLite Schema:**
+   - `shop_profile`: `id`, `name`, `address`, `phone`, `email`, `gst_number`, `logo_path`, `currency_code`, `currency_symbol`, `receipt_footer`, `paper_width` (`58mm` | `80mm`), `tax_inclusive` (bool).
+   - `products`: `id`, `name`, `sku` (unique), `barcode` (indexed), `price`, `cost_price`, `stock_qty`, `low_stock_threshold`, `category`, `image_path`, `tax_rate`, `is_active`, `created_at`, `updated_at`.
+   - `stock_movements`: `id`, `product_id` (FK), `change_qty`, `reason` (`sale`, `restock`, `adjustment`, `import`), `reference_id`, `note`, `created_at`.
+   - `sales_records`: `id`, `bill_number` (unique, auto-incremented/formatted), `customer_name`, `customer_phone`, `subtotal`, `tax_amount`, `discount_amount`, `total_amount`, `payment_method`, `items_json`, `created_at`.
+   - `printers`: `id`, `name`, `connection_type` (`tcp`, `serial`, `os`), `address`, `paper_width`, `is_default`.
+4. **Edge Cases & Seeding:**
+   - Handle duplicate SKU/barcode gracefully with `AppError::DuplicateEntry`.
+   - Implement `seed_demo_data` command (mirrors `demo_data_seeder_service.dart`) for first-time users.
+5. **Acceptance Criteria:** `cargo test` passes for all CRUD + transaction rollbacks; app boots with empty or seeded DB cleanly.
+
+---
+
+## Phase 2: Desktop POS Billing, Live Receipt Preview & Barcode Scanner
+**Goal:** Build the core billing screen (`BillingPOS`) mirroring `BillProvider` and `BillPreview`.
+
+### Detailed Steps & Scenarios:
+1. **State Management (`useBillStore.ts`):**
+   - Cart items: add, increment/decrement qty, remove item, item-level discount (% or flat), bill-level discount (% or flat), tax calculation (inclusive vs exclusive), customer details (`EditCustomerModal`), payment method (`Cash`, `Card`, `UPI/Online`).
+   - **Edge Cases:** Prevent negative totals; warn if item `qty > stock_qty` (configurable: allow or block); preserve cart in `localStorage` if app accidentally closes.
+2. **Split-Pane POS UI:**
+   - **Left Pane:** Instant search (name/SKU/barcode), category filter chips, product grid/list with stock badges (green/amber/red).
+   - **Right Pane:** Live `BillPreview` (styled like a thermal receipt—`58mm` or `80mm` width toggle), totals breakdown, and **Print & Save (`Cmd/Ctrl+P`)** / **Save Only** / **Clear** buttons.
+3. **Hardware Barcode Scanner & SKU Lookup:**
+   - `useBarcodeScanner` hook: listens globally for rapid keystrokes (<50ms/char) ending in `Enter` (ignoring input when user is typing inside a `<input>`/`<textarea>`).
+   - If barcode not found, show non-blocking toast: *"Barcode not found — Add new product?"* with quick-add action.
+   - `Cmd+K` / `Ctrl+K` opens **SKU Lookup Dialog** (`sku_lookup_dialog.dart`).
+4. **Atomic Checkout (`create_sale`):**
+   - Inside a single SQLite transaction: insert `sales_records`, decrement `products.stock_qty`, insert `stock_movements` (`reason = 'sale'`).
+
+---
+
+## Phase 3: Thermal Printing Engine (LAN, USB/Serial, OS Spooler)
+**Goal:** Replace mobile `print_bluetooth_thermal` with reliable desktop printing in Rust.
+
+### Detailed Steps & Scenarios:
+1. **ESC/POS Command Builder (`src-tauri/src/printer/escpos.rs`):**
+   - Port `esc_pos_utils_plus` + `receipt_raster_renderer.dart` logic to Rust:
+     - Init (`ESC @`), alignment (`ESC a`), bold/double-height (`ESC E`, `GS !`), feed & cut (`GS V`), cash drawer kick (`ESC p`).
+     - Support `58mm` (32 chars / 384px) and `80mm` (48 chars / 576px).
+     - Shop logo rasterization: convert PNG/JPG via Rust `image` crate → monochrome dithered ESC/POS bitmap (`GS v 0`).
+2. **Transport Layers:**
+   - **LAN / Network (`tcp.rs`):** `TcpStream::connect_timeout` (e.g., 3s timeout) to `<IP>:9100`. Return clear `AppError::PrinterUnreachable` if offline.
+   - **USB / Serial (`serial.rs`):** Enumerate COM (Windows) / `/dev/tty.*` (macOS) ports via `serialport` crate; configurable baud rate (default `9600` / `115200`).
+   - **OS Print Spooler (`os_print.rs`):** Generate thermal-sized PDF and open OS print dialog as fallback.
+3. **Printer Management UI (`PrinterSettingsPage` & `HardwareDetailsPage`):**
+   - Add/edit/delete printers, set default printer, **Test Print** button, paper width selector, and **Hardware Details** guide (`hardware_details_screen.dart`).
+   - **Status Indicator** (`connection_status.dart`) in app bar showing default printer status.
+
+---
+
+## Phase 4: Inventory Management, Stock Movements & Import/Export
+**Goal:** Mirror `manage_products_screen.dart`, `inventory_screen.dart`, `add_edit_product_screen.dart`, and `product_import_export_service.dart` with full desktop workflows.
+
+### Detailed Steps & Scenarios:
+1. **Inventory & Product Management UI (`InventoryPage`):**
+   - **Data Table:** Sortable by name, SKU, price, stock_qty, updated_at; filterable by All, Low Stock (`stock_qty <= low_stock_threshold`), Out of Stock (`stock_qty == 0`), Inactive, and Category.
+   - **Bulk Actions:** Multi-select rows to bulk-toggle active/inactive status or bulk-delete (soft-delete if referenced by `sales_records` so historical receipts never break).
+   - **Add/Edit Product Modal:**
+     - Fields: Name, SKU (auto-generate option + uniqueness check), Barcode, Price, Cost Price, Stock Qty, Low Stock Threshold, Category, Tax Rate, Active toggle.
+     - **Desktop Image Picker & Cropper:** Use `tauri-plugin-dialog` to pick PNG/JPG, crop/resize in React (`product_image_cropper_dialog.dart` equivalent), and save compressed image to OS app-data `images/` folder (store relative path in SQLite).
+2. **Stock Adjustment & Audit Trail:**
+   - **Quick Stock Adjustment Modal:** Add/subtract stock with reason (`restock`, `adjustment`, `damage`, `return`) and optional note.
+   - **Stock Movement History:** Per-product timeline showing every `sale`, `restock`, `adjustment`, and `import` with timestamp, delta (`+10` / `-2`), and reference ID.
+3. **CSV & Excel Import/Export (`src-tauri/src/export/excel_csv.rs`):**
+   - **Import (`import_products_preview` & `commit_product_import`):**
+     - Parse `.csv` (`csv` crate) and `.xlsx` (`calamine` crate) with flexible header mapping (case-insensitive).
+     - Validate every row: missing required fields (`name`, `price`), negative price/stock, non-numeric values, duplicate SKU/barcode within file or against SQLite.
+     - Return structured preview to **Import Preview Dialog** (`product_import_preview_dialog.dart`) showing valid rows vs. error rows (with exact row number & reason) and an option to *Skip invalid rows* or *Update existing SKUs*.
+     - Commit valid rows inside a single SQLite transaction + log `stock_movements` (`reason = 'import'`).
+   - **Export (`export_products`):**
+     - Export filtered/all products to `.csv` or `.xlsx` (`rust_xlsxwriter`) with native Save-As dialog.
+4. **Acceptance Criteria:** Soft-delete preserves past sales; 1,000+ row Excel import previews and commits in <1s without UI freeze.
+
+---
+
+## Phase 5: Sales History, Analytics, Shop Settings & UX Polish
+**Goal:** Mirror `sales_provider.dart`, `excel_report_service.dart`, `pdf_service.dart`, `edit_shop_screen.dart`, `theme_provider.dart`, `user_manual_screen.dart`, and `terms_privacy_screen.dart`.
+
+### Detailed Steps & Scenarios:
+1. **Sales History & Receipt Management (`SalesPage`):**
+   - **Filters:** Date-range presets (Today, Yesterday, This Week, This Month, Custom Range), payment method filter (`Cash`, `Card`, `UPI/Online`), and instant search by `bill_number`, `customer_name`, or `customer_phone`.
+   - **Receipt Detail Drawer/Modal:** View full itemized breakdown (`items_json`), customer info, tax/discount, and **Reprint Receipt** (sends to default thermal printer) or **Save as PDF** (`pdf_service.dart` equivalent).
+   - **Sales Reports Export:** Export filtered sales summary + itemized breakdown to `.xlsx` (`rust_xlsxwriter`) or `.pdf` (`printpdf`).
+2. **Analytics & Charts:**
+   - Summary KPI cards: Total Revenue, Total Bills, Average Bill Value, Estimated Profit (using `price - cost_price`).
+   - Interactive charts (`recharts`): Daily/Weekly Revenue trend & Top-Selling Products by quantity/revenue.
+3. **Shop Profile & App Settings (`SettingsPage`):**
+   - **Shop Profile (`edit_shop_screen.dart`):** Shop name, address, phone, email, GST/Tax ID, currency code/symbol (`currency_utils.dart`), tax-inclusive/exclusive default, receipt footer text, and **Shop Logo** (with `logo_cropper_dialog.dart` equivalent).
+   - **Theme & Locale (`theme_provider.dart`):** Light / Dark / System theme persistence; number/date formatting (`locale_utils.dart`).
+   - **Info & Help:** **User Manual** (`user_manual_screen.dart` — keyboard shortcuts, printer setup, barcode scanner guide) and **Terms & Privacy** (`terms_privacy_screen.dart`).
+4. **Desktop UX Polish:**
+   - **Notification / Toast System** (`top_notification_banner.dart` & `snackbar_utils.dart`): Non-blocking toasts for print success, low-stock alerts, and structured `AppError` messages.
+   - **Status Indicator** (`connection_status.dart`): Top/bottom bar badge showing default printer status & network status.
+5. **Acceptance Criteria:** Reprinting any historical bill produces identical output; Excel/PDF sales reports match SQLite totals to the cent.
+
+---
+
+## Phase 6: Build, Code Signing, Auto-Update & QA
+**Goal:** Package, sign, and distribute production-ready installers for macOS and Windows with automated updates and full QA.
+
+### Detailed Steps & Scenarios:
+1. **Cross-Platform Builds:**
+   - **macOS (on Mac with Xcode + CocoaPods):** `npm run tauri build` → produces Universal/Apple Silicon `.app` and `.dmg`.
+   - **Windows (on Windows with Visual Studio C++ Build Tools + WebView2):** `npm run tauri build` → produces `.exe` (NSIS) and `.msi`.
+   - **App Icons & Metadata:** Configure `tauri.conf.json` with app identifier, version, bundle icons (`.icns` for macOS, `.ico` for Windows), and minimum window size (`1024x700`).
+2. **Code Signing & Notarization:**
+   - **macOS:** Sign with Apple Developer ID Application certificate and notarize via `xcrun notarytool` so macOS Gatekeeper does not block launch.
+   - **Windows:** Sign `.exe`/`.msi` with EV/OV Code Signing Certificate (or Azure Trusted Signing) to prevent Windows SmartScreen warnings.
+3. **Auto-Updater (`tauri-plugin-updater`):**
+   - Host signed update manifest (`latest.json`) on GitHub Releases / S3.
+   - Check for updates on startup (non-blocking) + manual "Check for Updates" button in Settings (replaces `app_update_service.dart` & `app_update_dialog.dart`).
+4. **End-to-End QA Checklist (macOS & Windows):**
+   - **Offline & Persistence:** Create bills, close app mid-session, reopen — verify SQLite WAL persistence and cart recovery.
+   - **Atomic Transactions:** Simulate failure mid-checkout — verify `sales_records` and `products.stock_qty` roll back cleanly.
+   - **Printing:** Test 58mm & 80mm receipts (with shop logo) on LAN (port 9100), USB/Serial, and OS PDF spooler; verify timeout error when printer is off.
+   - **Hardware Scanner:** Scan 10+ items rapidly with a USB barcode scanner; test unknown barcode prompt.
+   - **Import/Export:** Import 1,000-row `.xlsx` with intentional errors; verify preview catches them; export sales `.xlsx` and `.pdf`.
+
+---
+
+## Deferred to Version 2 (Out of Scope for v1)
+- User Login / Registration (`auth_screen.dart`, `auth_service.dart`, Google/Apple Sign-In).
+- Cloud Backup & Multi-Device Sync (`sync_service.dart`, `cloud_backup_found_sheet.dart`).
+- Account-tied Subscriptions & Paywalls (`subscription_service.dart`, `upgrade_paywall_sheet.dart`).
