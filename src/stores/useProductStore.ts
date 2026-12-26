@@ -2,7 +2,7 @@
 import { create } from "zustand";
 import { api } from "../services/api";
 import type { Product, ProductInput } from "../types";
-import { FREE_PRODUCT_LIMIT, useSubscriptionStore } from "./useSubscriptionStore";
+import { useSyncStore } from "./useSyncStore";
 
 interface ProductState {
   products: Product[];
@@ -22,26 +22,22 @@ export const useProductStore = create<ProductState>((set, get) => ({
     set({ products, loaded: true });
   },
   upsert: async (input) => {
-    const isNew = !input.id;
-    if (isNew && !useSubscriptionStore.getState().canAddProduct(get().products.length)) {
-      throw {
-        code: "FREE_LIMIT_REACHED",
-        message: `Free plan supports up to ${FREE_PRODUCT_LIMIT} items. Upgrade to Desktop Pro for unlimited items & cloud sync.`,
-      };
-    }
     const saved = await api.upsertProduct(input);
     const rest = get().products.filter((p) => p.id !== saved.id);
     set({ products: [...rest, saved].sort((a, b) => a.name.localeCompare(b.name)) });
+    useSyncStore.getState().scheduleSync();
     return saved;
   },
   remove: async (ids) => {
     const out = await api.deleteProducts(ids);
     set({ products: get().products.filter((p) => !ids.includes(p.id)) });
+    useSyncStore.getState().scheduleSync();
     return out;
   },
   setActive: async (ids, active) => {
     await api.setProductsActive(ids, active);
     set({ products: get().products.map((p) => (ids.includes(p.id) ? { ...p, isActive: active } : p)) });
+    useSyncStore.getState().scheduleSync();
   },
   byId: (id) => get().products.find((p) => p.id === id),
 }));

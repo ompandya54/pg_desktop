@@ -1,14 +1,15 @@
 // Desktop POS (mirrors home_screen.dart + bill_screen.dart).
 // Left: search, category chips, product grid. Right: bill / receipt preview + checkout.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { LayoutGrid, List, Minus, Package, PackageOpen, PenLine, Plus, Printer, Search, Trash2, UserRound, X } from "lucide-react";
+import { LayoutGrid, List, MessageSquare, Minus, Package, PackageOpen, PenLine, Plus, Printer, Search, Split, Trash2, UserRound, X } from "lucide-react";
 import { BillPreview, type ReceiptData } from "../components/BillPreview";
 import { PrintViewModal } from "../components/PrintViewModal";
 import { CustomerModal } from "../components/pos/CustomerModal";
 import { CustomItemModal } from "../components/pos/CustomItemModal";
+import { OrderBar, SplitPaymentModal } from "../components/pos/FloorControls";
 import { SkuLookupDialog } from "../components/pos/SkuLookupDialog";
 import { VariantPicker } from "../components/pos/VariantPicker";
-import { Badge, Button, cx, EmptyState, IconButton, Kbd, NumberInput, Segmented } from "../components/ui";
+import { Badge, Button, cx, EmptyState, IconButton, Input, Kbd, Modal, NumberInput, Segmented } from "../components/ui";
 import { isTypingTarget, useBarcodeScanner } from "../hooks/useBarcodeScanner";
 import { api } from "../services/api";
 import { confirmAction } from "../services/confirm";
@@ -260,17 +261,38 @@ export function BillingPOS() {
     [products, add, addProductWithBarcode],
   );
 
-  const modalOpen = modal !== null || variantFor !== null || printView !== null;
+  const [splitOpen, setSplitOpen] = useState(false);
+  const [notesFor, setNotesFor] = useState<string | null>(null);
+  const modalOpen = modal !== null || variantFor !== null || printView !== null || splitOpen;
   useBarcodeScanner(handleCode, !modalOpen);
 
   // ------------------------------------------------------------ checkout
-  const totals = cartTotals(bill.lines, bill.discount, shop.taxRate, shop.taxInclusive);
+  const totals = cartTotals(bill.lines, bill.discount, shop, bill.packagingCharge);
 
   const hasCustomer = Boolean(bill.customerName.trim() || bill.customerPhone.trim());
 
+  // A new bill starts with the shop's default packaging charge (mobile parity).
+  const firstLine = bill.lines.length > 0;
   useEffect(() => {
-    if (!hasCustomer && bill.paymentMethod === "credit") {
-      bill.setPayment("cash");
+    if (firstLine && bill.packagingCharge === 0 && (shop.packagingCharge ?? 0) > 0 && useBillStore.getState().lines.length === 1) {
+      bill.setPackaging(shop.packagingCharge);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [firstLine]);
+
+  // A split that no longer adds up (items changed) falls back to choosing again.
+  useEffect(() => {
+    if (bill.paymentMethod !== "Split") return;
+    const sum = bill.splitPayments.reduce((a, r) => a + r.amount, 0);
+    if (Math.abs(sum - totals.total) >= 0.01) {
+      bill.setSplitPayments([]);
+      bill.setPayment("Cash");
+    }
+  }, [totals.total, bill]);
+
+  useEffect(() => {
+    if (!hasCustomer && bill.paymentMethod === "Credit / Due") {
+      bill.setPayment("Cash");
     }
   }, [hasCustomer, bill]);
 
@@ -278,7 +300,8 @@ export function BillingPOS() {
     async (print: boolean) => {
       const s = useBillStore.getState();
       if (busy || s.lines.length === 0) return;
-      if (s.paymentMethod === "credit" && !s.customerName.trim() && !s.customerPhone.trim()) {
+      const needsCustomer = s.paymentMethod === "Credit / Due" || (s.paymentMethod === "Split" && s.splitPayments.some((x) => x.mode === "Credit / Due" && x.amount > 0));
+      if (needsCustomer && !s.customerName.trim() && !s.customerPhone.trim()) {
         notify.warning("Customer required", "Select a customer before saving a Due bill.");
         setModal("customer");
         return;
@@ -409,6 +432,8 @@ export function BillingPOS() {
     items: bill.lines.map((l) => ({ name: l.name, variantName: l.variantName, quantity: l.quantity, unitPrice: l.unitPrice, lineTotal: lineTotal(l.unitPrice, l.quantity) })),
     subtotal: totals.subtotal,
     discount: totals.discount,
+    packaging: totals.packaging,
+    splitPayments: bill.paymentMethod === "Split" ? bill.splitPayments : [],
     taxLabel: shop.taxLabel,
     taxRate: shop.taxRate,
     taxInclusive: shop.taxInclusive,
@@ -655,6 +680,7 @@ export function BillingPOS() {
           )}
           <Kbd>F2</Kbd>
         </button>
+        <OrderBar />
 
         <div className="min-h-0 flex-1 overflow-y-auto">
           {rightTab === "receipt" ? (
@@ -675,6 +701,7 @@ export function BillingPOS() {
                       <p className="truncate text-sm font-medium" title={displayItemName(l.name, l.variantName)}>
                         {displayItemName(l.name, l.variantName)}
                       </p>
+                      {l.notes && <p className="truncate text-[11px] text-accent italic">“{l.notes}”</p>}
                       <p className="num text-xs text-ink-2">
                         {formatMoneyCompact(l.unitPrice, currency)} each
                         {level !== "untracked" && left < 0 && <span className="ml-2 text-amber-600">exceeds stock by {-left}</span>}
@@ -700,6 +727,9 @@ export function BillingPOS() {
                       </IconButton>
                     </div>
                     <span className="num w-20 text-right text-sm font-semibold">{formatMoneyCompact(lineTotal(l.unitPrice, l.quantity), currency)}</span>
+                    <IconButton label="Kitchen note" className="h-7 w-7" onClick={() => setNotesFor(l.key)}>
+                      <MessageSquare size={13} />
+                    </IconButton>
                     <IconButton label="Remove" className="h-7 w-7" onClick={() => bill.remove(l.key)}>
                       <X size={14} />
                     </IconButton>
@@ -736,7 +766,11 @@ export function BillingPOS() {
               </div>
             </div>
             {totals.discount > 0 && <Line label="" value={`−${formatMoney(totals.discount, currency, shop.locale)}`} muted />}
-            {shop.taxRate > 0 && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-ink-2">Packaging</span>
+              <NumberInput aria-label="Packaging charge" value={bill.packagingCharge} min={0} onChange={(v) => bill.setPackaging(v)} className="h-6 w-16 text-xs" />
+            </div>
+            {totals.tax > 0 && (
               <Line
                 label={`${shop.taxLabel} ${shop.taxRate}%${shop.taxInclusive ? " (incl.)" : ""}`}
                 value={formatMoney(totals.tax, currency, shop.locale)}
@@ -751,23 +785,35 @@ export function BillingPOS() {
             size="sm"
             value={bill.paymentMethod}
             onChange={(m) => {
+              if (m === "Split") {
+                setSplitOpen(true);
+                return;
+              }
               bill.setPayment(m);
-              if (m === "credit" && !hasCustomer) {
+              if (m === "Credit / Due" && !hasCustomer) {
                 notify.info("Customer needed for Due", "Enter or select a customer.");
                 setModal("customer");
               }
             }}
             options={[
-              { value: "cash", label: "Cash" },
-              { value: "card", label: "Card" },
-              { value: "upi", label: "UPI / Online" },
-              {
-                value: "credit",
-                label: "Due",
-              },
+              { value: "Cash", label: "Cash" },
+              { value: "Card", label: "Card" },
+              { value: "UPI / QR", label: "UPI / QR" },
+              { value: "Credit / Due", label: "Due" },
+              { value: "Split", label: "Split" },
             ]}
           />
-          {bill.paymentMethod === "credit" && (
+          {bill.paymentMethod === "Split" && bill.splitPayments.length > 0 && (
+            <button type="button" onClick={() => setSplitOpen(true)} className="flex w-full flex-wrap items-center gap-x-3 gap-y-0.5 rounded-md border border-line px-2.5 py-1.5 text-left text-xs hover:bg-muted">
+              <Split size={12} className="text-accent" />
+              {bill.splitPayments.map((x) => (
+                <span key={x.mode} className="num">
+                  {x.mode === "Credit / Due" ? "Due" : x.mode} <b>{formatMoney(x.amount, currency, shop.locale)}</b>
+                </span>
+              ))}
+            </button>
+          )}
+          {bill.paymentMethod === "Credit / Due" && (
             <div className="flex items-center justify-between gap-2 rounded-md border border-amber-300/60 bg-amber-50/70 px-2.5 py-1.5 text-xs dark:border-amber-700/50 dark:bg-amber-950/30">
               <span className="font-medium text-amber-800 dark:text-amber-300">Paid Now</span>
               <input
@@ -817,6 +863,8 @@ export function BillingPOS() {
       />
       <CustomerModal open={modal === "customer"} name={bill.customerName} phone={bill.customerPhone} onSave={bill.setCustomer} onClose={() => setModal(null)} />
       <CustomItemModal open={modal === "custom"} onAdd={bill.addCustom} onClose={() => setModal(null)} />
+      {splitOpen && <SplitPaymentModal total={totals.total} hasCustomer={hasCustomer} onClose={() => setSplitOpen(false)} />}
+      {notesFor && <NotesModal lineKey={notesFor} onClose={() => setNotesFor(null)} />}
       <PrintViewModal
         sale={printView}
         logoUrl={logoUrl}
@@ -1072,5 +1120,38 @@ function ProductRow({ product: p, currency, inCart, highlighted, onAdd }: Produc
       </div>
       <span className="num w-24 shrink-0 text-right text-sm font-semibold text-ink">{priceText}</span>
     </button>
+  );
+}
+
+function NotesModal({ lineKey, onClose }: { lineKey: string; onClose: () => void }) {
+  const line = useBillStore((s) => s.lines.find((l) => l.key === lineKey));
+  const setLineNotes = useBillStore((s) => s.setLineNotes);
+  const [text, setText] = useState(line?.notes ?? "");
+  if (!line) return null;
+  const quick = ["Less spicy", "Extra spicy", "No onion", "No garlic", "Jain", "Parcel"];
+  return (
+    <Modal open title="Kitchen note" subtitle={displayItemName(line.name, line.variantName)} onClose={onClose}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          setLineNotes(lineKey, text);
+          onClose();
+        }}
+      >
+        <Input value={text} onChange={(e) => setText(e.target.value)} placeholder="e.g. Less spicy" autoFocus />
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          {quick.map((q) => (
+            <button key={q} type="button" className="rounded-full border border-line px-2.5 py-0.5 text-xs text-ink-2 hover:bg-muted" onClick={() => setText((t) => (t ? `${t}, ${q}` : q))}>
+              {q}
+            </button>
+          ))}
+        </div>
+        <p className="mt-2 text-xs text-ink-3">Printed on the KOT and the bill.</p>
+        <div className="mt-4 flex justify-end gap-2">
+          <Button onClick={onClose}>Cancel</Button>
+          <Button type="submit" variant="primary">Save note</Button>
+        </div>
+      </form>
+    </Modal>
   );
 }

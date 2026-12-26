@@ -5,7 +5,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use super::{now_rfc3339, sync};
+use super::now_rfc3339;
 use crate::error::{AppError, AppResult};
 use crate::models::ShopProfile;
 
@@ -20,6 +20,23 @@ pub fn get_shop_profile(conn: &Connection) -> AppResult<ShopProfile> {
 }
 
 pub fn save_shop_profile(conn: &Connection, profile: &ShopProfile) -> AppResult<ShopProfile> {
+    write_profile(conn, profile, "dirty", None)
+}
+
+/// Profile pulled from the cloud: stored as-is (keeping its timestamp) and not re-pushed.
+pub fn save_synced_profile(conn: &Connection, profile: &ShopProfile) -> AppResult<ShopProfile> {
+    let at = if profile.updated_at.is_empty() { None } else { Some(profile.updated_at.clone()) };
+    let mut p = profile.clone();
+    if p.name.trim().is_empty() {
+        p.name = get_shop_profile(conn)?.name;
+    }
+    if p.name.trim().is_empty() {
+        p.name = "My Shop".into();
+    }
+    write_profile(conn, &p, "synced", at)
+}
+
+fn write_profile(conn: &Connection, profile: &ShopProfile, status: &str, updated_at: Option<String>) -> AppResult<ShopProfile> {
     let mut p = profile.clone();
     p.name = p.name.trim().to_string();
     if p.name.is_empty() {
@@ -37,18 +54,26 @@ pub fn save_shop_profile(conn: &Connection, profile: &ShopProfile) -> AppResult<
     if p.tax_label.trim().is_empty() {
         p.tax_label = "Tax".into();
     }
-    p.updated_at = now_rfc3339();
+    if p.kitchen_slip_mode != "separate" {
+        p.kitchen_slip_mode = "combined".into();
+    }
+    if p.default_customer_name.trim().is_empty() {
+        p.default_customer_name = "Walk-in Customer".into();
+    }
+    if !p.packaging_charge.is_finite() || p.packaging_charge < 0.0 {
+        p.packaging_charge = 0.0;
+    }
+    p.updated_at = updated_at.unwrap_or_else(now_rfc3339);
     let json = serde_json::to_string(&p)?;
     conn.execute(
-        "INSERT INTO shop_profile (id, data_json, sync_status, updated_at, logo_base64) VALUES (1, ?1, 'dirty', ?2, ?3)
+        "INSERT INTO shop_profile (id, data_json, sync_status, updated_at, logo_base64) VALUES (1, ?1, ?4, ?2, ?3)
          ON CONFLICT(id) DO UPDATE SET
            data_json = excluded.data_json,
-           sync_status = 'dirty',
+           sync_status = excluded.sync_status,
            updated_at = excluded.updated_at,
            logo_base64 = excluded.logo_base64",
-        params![json, p.updated_at, p.logo_base64],
+        params![json, p.updated_at, p.logo_base64, status],
     )?;
-    sync::enqueue_sync(conn, "shop", "shop", "upsert", &json)?;
     Ok(p)
 }
 

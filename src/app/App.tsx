@@ -1,8 +1,11 @@
 import { useEffect, useState } from "react";
-import { BarChart3, Boxes, PanelLeftClose, PanelLeftOpen, Printer, Receipt, Settings as SettingsIcon, User, Users } from "lucide-react";
+import { BarChart3, Boxes, CloudOff, PanelLeftClose, PanelLeftOpen, Printer, Receipt, RefreshCw, Settings as SettingsIcon, User, Users } from "lucide-react";
+import logo from "../assets/printigo-logo.png";
 import { Toasts } from "../components/Toasts";
 import { PendingDeletionModal } from "../components/auth/PendingDeletionModal";
 import { ShopSetupModal } from "../components/onboarding/ShopSetupModal";
+import { useOnlineOrdersPolling } from "../components/pos/OnlineOrders";
+import { AnnouncementBanner, GateScreen } from "../components/system/GateScreens";
 import { cx, IconButton } from "../components/ui";
 import { AuthPage } from "../pages/AuthPage";
 import { BillingPOS } from "../pages/BillingPOS";
@@ -10,15 +13,17 @@ import { CustomersPage } from "../pages/CustomersPage";
 import { InventoryPage } from "../pages/InventoryPage";
 import { SalesPage } from "../pages/SalesPage";
 import { SettingsPage } from "../pages/SettingsPage";
+import { api, setSyncedWriteListener } from "../services/api";
+import { updateAvailable, viewLicense } from "../services/license";
 import { useAuthStore } from "../stores/useAuthStore";
 import { useNavStore, type Page } from "../stores/useNavStore";
+import { useNetStore } from "../stores/useNetStore";
 import { usePrinterStore } from "../stores/usePrinterStore";
 import { useProductStore } from "../stores/useProductStore";
 import { useShopStore } from "../stores/useShopStore";
-import { useSubscriptionStore } from "../stores/useSubscriptionStore";
 import { useSyncStore } from "../stores/useSyncStore";
+import { useSystemStore, wireSystemGates } from "../stores/useSystemStore";
 import { notify } from "../stores/useToastStore";
-import { api } from "../services/api";
 
 const NAV: { page: Page; label: string; icon: typeof Receipt }[] = [
   { page: "pos", label: "Billing", icon: Receipt },
@@ -28,17 +33,24 @@ const NAV: { page: Page; label: string; icon: typeof Receipt }[] = [
   { page: "settings", label: "Settings", icon: SettingsIcon },
 ];
 
+const MIN = 60_000;
+
 export function App() {
   const { page, go, sidebarOpen, toggleSidebar } = useNavStore();
   const shop = useShopStore((s) => s.profile);
   const authStatus = useAuthStore((s) => s.status);
-  const authUserUid = useAuthStore((s) => s.user?.uid);
-  const isDesktopPro = useSubscriptionStore((s) => s.isDesktopPro);
+  const user = useAuthStore((s) => s.user);
   const isPendingDeletion = useAuthStore((s) => s.isPendingDeletion);
   const shopSetupCompleted = useAuthStore((s) => s.shopSetupCompleted);
+  const gate = useSystemStore((s) => s.gate);
   const [ready, setReady] = useState(false);
+  useOnlineOrdersPolling();
 
   useEffect(() => {
+    setSyncedWriteListener(() => useSyncStore.getState().scheduleSync());
+    wireSystemGates(() => {
+      if (useAuthStore.getState().status === "signed_in") void useAuthStore.getState().signOut("Your session has expired. Please sign in again.");
+    });
     (async () => {
       try {
         await useAuthStore.getState().init();
@@ -46,7 +58,6 @@ export function App() {
           useShopStore.getState().load(),
           useProductStore.getState().load(),
           usePrinterStore.getState().load(),
-          useSubscriptionStore.getState().load(),
           useSyncStore.getState().refreshPending(),
         ]);
       } catch (e) {
@@ -54,30 +65,41 @@ export function App() {
       } finally {
         setReady(true);
       }
+      void useSystemStore.getState().refreshAppControl();
     })();
-    const t = setInterval(() => void usePrinterStore.getState().refreshStatus(), 30_000);
-    const syncTimer = setInterval(() => {
-      void useSyncStore.getState().syncNow().catch(() => {});
-      void useSyncStore.getState().checkScheduledBackup().catch(() => {});
-    }, 60_000);
-    return () => {
-      clearInterval(t);
-      clearInterval(syncTimer);
-    };
+    const sys = useSystemStore.getState;
+    const timers = [
+      setInterval(() => void usePrinterStore.getState().refreshStatus(), 30_000),
+      // Safety net; edits already schedule a sync a few seconds later.
+      setInterval(() => void useSyncStore.getState().syncNow().catch(() => {}), 5 * MIN),
+      setInterval(() => void sys().ping(), 15 * MIN),
+      setInterval(() => void sys().refreshAppControl(), 30 * MIN),
+      // Re-check the cached license offline too (trial running out mid-day).
+      setInterval(() => sys().reevaluate(), MIN),
+    ];
+    return () => timers.forEach(clearInterval);
   }, []);
 
+  // Back online → push what was billed offline, pull the other devices' changes.
   useEffect(() => {
-    if (ready && authStatus === "signed_in" && authUserUid) {
-      useSubscriptionStore.getState().subscribeToCloud(authUserUid);
-    }
-  }, [ready, authStatus, authUserUid]);
+    let was = useNetStore.getState().online;
+    return useNetStore.subscribe((s) => {
+      if (s.online && !was) {
+        void useSyncStore.getState().syncNow().catch(() => {});
+        void useSystemStore.getState().ping();
+      }
+      was = s.online;
+    });
+  }, []);
 
-  // Immediately sync all local Free-Plan data to Firebase on sign-in or when Desktop Pro / Trial activates.
+  // Signed in (at start or just now) → refresh the license and sync.
   useEffect(() => {
-    if (ready && authStatus === "signed_in" && isDesktopPro) {
-      void useSyncStore.getState().syncNow().catch(() => {});
-    }
-  }, [ready, authStatus, isDesktopPro]);
+    if (!ready || authStatus !== "signed_in" || !user?.uid) return;
+    void (async () => {
+      await useSystemStore.getState().refreshLicense();
+      await useSyncStore.getState().syncNow().catch(() => {});
+    })();
+  }, [ready, authStatus, user?.uid]);
 
   // Ctrl/Cmd + 1..5 switches screens; Ctrl/Cmd + B toggles the sidebar.
   useEffect(() => {
@@ -98,7 +120,25 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [go, toggleSidebar]);
 
-  if (ready && authStatus === "signed_in" && isPendingDeletion) {
+  if (!ready || authStatus === "loading") {
+    return (
+      <div className="flex h-full items-center justify-center bg-canvas">
+        <img src={logo} alt="Printigo" className="h-14 w-14 animate-pulse rounded-2xl object-contain" />
+      </div>
+    );
+  }
+
+  // Maintenance / force update apply before sign-in too.
+  if (gate && (authStatus === "signed_in" || gate === "maintenance" || gate === "force_update")) {
+    return (
+      <>
+        <GateScreen gate={gate} />
+        <Toasts />
+      </>
+    );
+  }
+
+  if (authStatus === "signed_in" && isPendingDeletion) {
     return (
       <>
         <AuthPage />
@@ -108,7 +148,7 @@ export function App() {
     );
   }
 
-  if (ready && authStatus === "unauthenticated") {
+  if (authStatus === "unauthenticated") {
     return (
       <>
         <AuthPage />
@@ -134,12 +174,10 @@ export function App() {
         >
           {sidebarOpen ? (
             <>
-              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-accent text-white">
-                <Receipt size={15} />
-              </div>
+              <img src={logo} alt="Printigo" className="h-7 w-7 shrink-0 rounded-md object-contain" />
               <div className="min-w-0 flex-1 overflow-hidden">
-                <p className="truncate text-sm font-semibold leading-tight">{shop?.name || "ReceiptPrint - POS"}</p>
-                <p className="truncate text-[11px] leading-tight text-ink-3">Point of sale</p>
+                <p className="truncate text-sm leading-tight font-semibold">{shop?.name || "Printigo"}</p>
+                <p className="truncate text-[11px] leading-tight text-ink-3">Printigo POS</p>
               </div>
               <IconButton label="Hide sidebar (Ctrl+B)" onClick={toggleSidebar} className="shrink-0">
                 <PanelLeftClose size={16} />
@@ -198,9 +236,7 @@ export function App() {
             <User size={15} className="shrink-0 text-accent" />
             {sidebarOpen ? (
               <span className="min-w-0 flex-1 truncate text-left">
-                {useAuthStore.getState().status === "signed_in"
-                  ? useAuthStore.getState().user?.displayName || "Account"
-                  : "Offline Guest"}
+                {user?.displayName || user?.email || "Account"}
               </span>
             ) : (
               <RailTooltip label="Account & Plan" shortcut="" />
@@ -210,6 +246,8 @@ export function App() {
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
+        <AnnouncementBanner />
+        <TrialBanner />
         <main className="min-h-0 flex-1">
           {!ready ? null : page === "pos" ? (
             <BillingPOS />
@@ -226,7 +264,7 @@ export function App() {
         <StatusBar />
       </div>
       <Toasts />
-      {ready && !shopSetupCompleted && <ShopSetupModal />}
+      {!shopSetupCompleted && <ShopSetupModal />}
     </div>
   );
 }
@@ -243,26 +281,72 @@ function RailTooltip({ label, shortcut }: { label: string; shortcut: string }) {
   );
 }
 
+/** Last days of the trial / plan, like mobile's renewal reminder. */
+function TrialBanner() {
+  const license = useSystemStore((s) => s.license);
+  const view = viewLicense(license);
+  const go = useNavStore((s) => s.go);
+  if (!view.active || view.daysLeft === null || view.daysLeft > 5) return null;
+  const left = view.daysLeft === 0 ? "ends today" : `ends in ${view.daysLeft} day${view.daysLeft === 1 ? "" : "s"}`;
+  return (
+    <div className="flex items-center justify-between gap-3 border-b border-amber-300/60 bg-amber-50 px-4 py-1.5 text-xs text-amber-900 dark:border-amber-700/50 dark:bg-amber-950/30 dark:text-amber-200">
+      <span>
+        Your {view.isTrial ? "free trial" : "subscription"} {left}.
+      </span>
+      <button type="button" className="font-semibold hover:underline" onClick={() => go("settings", "account")}>
+        Renew now →
+      </button>
+    </div>
+  );
+}
+
+function SyncIndicator() {
+  const { status, pendingCount, lastSyncAt, lastError } = useSyncStore();
+  const online = useNetStore((s) => s.online);
+  const waking = useNetStore((s) => s.waking);
+  const go = useNavStore((s) => s.go);
+  const label = !online
+    ? pendingCount > 0
+      ? `Offline · ${pendingCount} change${pendingCount === 1 ? "" : "s"} saved on this computer`
+      : "Offline · data saved on this computer"
+    : status === "syncing"
+      ? waking
+        ? "Waking up the server…"
+        : "Syncing…"
+      : status === "error"
+        ? "Sync failed · will retry"
+        : pendingCount > 0
+          ? `${pendingCount} change${pendingCount === 1 ? "" : "s"} waiting to sync`
+          : lastSyncAt
+            ? `Synced ${new Date(lastSyncAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+            : "Online";
+  const dot = !online ? "bg-amber-500" : status === "error" ? "bg-red-500" : pendingCount > 0 ? "bg-amber-500" : "bg-emerald-500";
+  return (
+    <button
+      type="button"
+      className="flex items-center gap-1.5 rounded px-1.5 py-0.5 hover:bg-muted"
+      title={lastError ?? "Cloud sync: click for details, or to sync now"}
+      onClick={() => {
+        go("settings", "account");
+        if (online) void useSyncStore.getState().syncNow({ manual: true }).catch(() => {});
+      }}
+    >
+      {!online ? <CloudOff size={12} /> : <RefreshCw size={12} className={cx(status === "syncing" && "animate-spin")} />}
+      <span className={cx("h-1.5 w-1.5 rounded-full", dot)} />
+      {label}
+    </button>
+  );
+}
+
 function StatusBar() {
   const { status, refreshStatus, checking } = usePrinterStore();
   const go = useNavStore((s) => s.go);
   const sidebarOpen = useNavStore((s) => s.sidebarOpen);
   const toggleSidebar = useNavStore((s) => s.toggleSidebar);
   const [version, setVersion] = useState("");
-  const [online, setOnline] = useState(() => (typeof navigator !== "undefined" ? navigator.onLine : true));
+  const update = useSystemStore((s) => updateAvailable(s.appControl) && s.appControl?.latest_app_version);
   useEffect(() => {
     api.appInfo().then((i) => setVersion(i.version)).catch(() => {});
-    const onOnline = () => {
-      setOnline(true);
-      void useSyncStore.getState().syncNow().catch(() => {});
-    };
-    const onOffline = () => setOnline(false);
-    window.addEventListener("online", onOnline);
-    window.addEventListener("offline", onOffline);
-    return () => {
-      window.removeEventListener("online", onOnline);
-      window.removeEventListener("offline", onOffline);
-    };
   }, []);
 
   const dot =
@@ -307,10 +391,10 @@ function StatusBar() {
           {label}
         </button>
       </div>
-      <span className="flex items-center gap-1.5">
-        <span className={cx("h-1.5 w-1.5 rounded-full", online ? "bg-emerald-500" : "bg-amber-500")} />
-        {online ? "Online · cloud ready" : "Offline · data saved on this computer"}
-        {version && ` · v${version}`}
+      <span className="flex items-center gap-2">
+        <SyncIndicator />
+        {update && <span className="rounded bg-accent-soft px-1.5 py-0.5 font-medium text-accent">Update v{update} available</span>}
+        {version && <span className="text-ink-3">v{version}</span>}
       </span>
     </footer>
   );

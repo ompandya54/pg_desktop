@@ -2,8 +2,11 @@
 import { create } from "zustand";
 import { api } from "../services/api";
 import { isoDay } from "../services/format";
-import type { PaymentMethod, SaleRecord } from "../types";
+import { normalizePaymentMode } from "../services/billMath";
+import type { PaymentMethod, SaleRecord, SplitPayment } from "../types";
 import { useCustomerStore } from "./useCustomerStore";
+import { useProductStore } from "./useProductStore";
+import { useSyncStore } from "./useSyncStore";
 
 export type Period = "today" | "yesterday" | "week" | "month" | "all" | "custom";
 
@@ -47,7 +50,8 @@ interface SalesState {
   loading: boolean;
   set: (patch: Partial<Pick<SalesState, "period" | "custom" | "search" | "payment">>) => void;
   load: () => Promise<void>;
-  updatePayment: (id: string, paymentMethod: PaymentMethod) => Promise<SaleRecord>;
+  updatePayment: (id: string, paymentMethod: PaymentMethod, splits?: SplitPayment[]) => Promise<SaleRecord>;
+  voidSale: (id: string, restock: boolean) => Promise<SaleRecord>;
 }
 
 export const useSalesStore = create<SalesState>((set, get) => ({
@@ -72,15 +76,24 @@ export const useSalesStore = create<SalesState>((set, get) => ({
       set({ loading: false });
     }
   },
-  updatePayment: async (id, paymentMethod) => {
-    const updated = await api.updateSalePayment(id, paymentMethod);
+  updatePayment: async (id, paymentMethod, splits) => {
+    const updated = await api.updateSalePayment(id, paymentMethod, splits);
     set((s) => ({
       records: s.records
         .map((r) => (r.id === id ? updated : r))
-        .filter((r) => !s.payment || r.paymentMethod === s.payment),
+        .filter((r) => !s.payment || normalizePaymentMode(String(r.paymentMethod)) === s.payment),
     }));
     void useCustomerStore.getState().load().catch(() => {});
+    useSyncStore.getState().scheduleSync();
     return updated;
+  },
+  voidSale: async (id, restock) => {
+    const voided = await api.voidSale(id, restock);
+    set((s) => ({ records: s.records.filter((r) => r.id !== id) }));
+    void useCustomerStore.getState().load().catch(() => {});
+    void useProductStore.getState().load().catch(() => {});
+    useSyncStore.getState().scheduleSync();
+    return voided;
   },
 }));
 
@@ -121,4 +134,27 @@ export function summarize(records: SaleRecord[]): SalesSummary {
     profit: net - cost,
     topItems: [...items.entries()].map(([name, v]) => ({ name, ...v })).sort((a, b) => b.qty - a.qty).slice(0, 5),
   };
+}
+
+export const REPORT_MODES = ["Cash", "UPI / QR", "Card", "Credit / Due"] as const;
+
+/** Money collected per mode; split bills count per part, dues as Credit / Due. */
+export function paymentBreakdown(records: SaleRecord[]): Record<(typeof REPORT_MODES)[number], number> {
+  const out = { Cash: 0, "UPI / QR": 0, Card: 0, "Credit / Due": 0 };
+  const add = (mode: string, amount: number) => {
+    const m = normalizePaymentMode(mode) as keyof typeof out;
+    if (m in out) out[m] += amount;
+  };
+  for (const r of records) {
+    if (r.isVoided) continue;
+    if (r.splitPayments?.length) {
+      for (const p of r.splitPayments) add(String(p.mode), p.amount);
+    } else if ((r.khataDueAmount ?? 0) > 0 && (r.khataDueAmount ?? 0) < r.totalAmount) {
+      add("Cash", r.totalAmount - (r.khataDueAmount ?? 0));
+      add("Credit / Due", r.khataDueAmount ?? 0);
+    } else {
+      add(String(r.paymentMethod), r.totalAmount);
+    }
+  }
+  return out;
 }

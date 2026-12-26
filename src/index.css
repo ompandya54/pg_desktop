@@ -1,53 +1,98 @@
 @import "tailwindcss";
 
-@font-face { font-family: "Inter"; font-weight: 400; font-display: swap; src: url("./assets/fonts/Inter-Regular.ttf") format("truetype"); }
-@font-face { font-family: "Inter"; font-weight: 500; font-display: swap; src: url("./assets/fonts/Inter-Medium.ttf") format("truetype"); }
-@font-face { font-family: "Inter"; font-weight: 600; font-display: swap; src: url("./assets/fonts/Inter-SemiBold.ttf") format("truetype"); }
-@font-face { font-family: "Inter"; font-weight: 700; font-display: swap; src: url("./assets/fonts/Inter-Bold.ttf") format("truetype"); }
+/* ── Fonts ─────────────────────────────────────────────────────────────
+   Plus Jakarta Sans (UI, same as Printigo mobile) + Noto Sans Devanagari /
+   Gujarati for regional names (loaded only when those scripts appear). */
+@font-face { font-family: "Plus Jakarta Sans"; font-weight: 400; font-display: swap; src: url("./assets/fonts/PlusJakartaSans-Regular.ttf") format("truetype"); }
+@font-face { font-family: "Plus Jakarta Sans"; font-weight: 500; font-display: swap; src: url("./assets/fonts/PlusJakartaSans-Medium.ttf") format("truetype"); }
+@font-face { font-family: "Plus Jakarta Sans"; font-weight: 600; font-display: swap; src: url("./assets/fonts/PlusJakartaSans-SemiBold.ttf") format("truetype"); }
+@font-face { font-family: "Plus Jakarta Sans"; font-weight: 700; font-display: swap; src: url("./assets/fonts/PlusJakartaSans-Bold.ttf") format("truetype"); }
+@font-face { font-family: "Plus Jakarta Sans"; font-weight: 800; font-display: swap; src: url("./assets/fonts/PlusJakartaSans-ExtraBold.ttf") format("truetype"); }
+@font-face { font-family: "Noto Sans Devanagari"; font-weight: 100 900; font-display: swap; src: url("./assets/fonts/NotoSansDevanagari.ttf") format("truetype"); unicode-range: U+0900-097F, U+1CD0-1CFF, U+A8E0-A8FF; }
+@font-face { font-family: "Noto Sans Gujarati"; font-weight: 100 900; font-display: swap; src: url("./assets/fonts/NotoSansGujarati.ttf") format("truetype"); unicode-range: U+0A80-0AFF; }
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* Design tokens: neutral surfaces, 1px borders, one accent (brand blue). */
+/* ── Design tokens (mirror lib/core/theme/app_tokens.dart) ─────────────
+   Colours come from the active preset (src/stores/useThemeStore.ts), which
+   writes the CSS variables below on <html>. */
 @theme {
-  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+  --font-sans: "Plus Jakarta Sans", "Noto Sans Devanagari", "Noto Sans Gujarati", ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+  /* Receipt preview: crisp mono like a thermal printer. */
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "SF Mono", Menlo, Consolas, "Noto Sans Devanagari", "Noto Sans Gujarati", monospace;
 
   --color-accent: var(--accent);
   --color-accent-hover: var(--accent-hover);
   --color-accent-soft: var(--accent-soft);
+  --color-accent-line: var(--accent-line);
+  --color-accent-ink: var(--accent-ink);
+  --color-highlight: var(--highlight);
+  --color-brand: var(--brand);
 
   --color-canvas: var(--canvas);
   --color-surface: var(--surface);
   --color-muted: var(--muted);
   --color-line: var(--line);
+  --color-line-soft: var(--line-soft);
   --color-ink: var(--ink);
   --color-ink-2: var(--ink-2);
   --color-ink-3: var(--ink-3);
+
+  --color-success: #10b981;
+  --color-warning: #d97706;
+  --color-danger: #dc2626;
+  --color-info: #0284c7;
+  --color-whatsapp: #25d366;
+
+  /* Radii: 8 / 12 / 16 / 20 / 24 / pill (desktop keeps controls compact). */
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-2xl: 20px;
+  --radius-3xl: 24px;
+
+  --shadow-soft: var(--shadow-soft-v);
+  --shadow-raised: var(--shadow-raised-v);
+  --shadow-glow: 0 8px 18px -6px color-mix(in srgb, var(--grad-to) 55%, transparent);
+
+  --ease-premium: cubic-bezier(0.22, 1, 0.36, 1);
+  --animate-fade-up: pg-fade-up 320ms var(--ease-premium) both;
 }
 
 :root {
-  --accent: #1976d2;
-  --accent-hover: #1565c0;
-  --accent-soft: #e3f2fd;
-  --canvas: #f8fafc;
+  /* Printigo Red defaults (overwritten by the theme store before first paint). */
+  --brand: #ea335d;
+  --accent: #ea335d;
+  --accent-hover: #be123c;
+  --accent-soft: #fff1f2;
+  --accent-line: #fecdd3;
+  --accent-ink: #ea335d;
+  --highlight: #fe583b;
+  --grad-from: #fe583b;
+  --grad-to: #ea335d;
+  --hero-from: #fe583b;
+  --hero-to: #ea335d;
+  --canvas: #fffbfb;
   --surface: #ffffff;
-  --muted: #f1f5f9;
-  --line: #e2e8f0;
-  --ink: #0f172a;
-  --ink-2: #475569;
-  --ink-3: #94a3b8;
+  --muted: #fff5f5;
+  --line: #ffe4e6;
+  --line-soft: #fff1f2;
+  --ink: #1f1215;
+  --ink-2: #4c2830;
+  --ink-3: #9e717b;
+
+  --shadow-soft-v: 0 6px 16px color-mix(in srgb, var(--ink) 4%, transparent), 0 1px 2px color-mix(in srgb, var(--ink) 3%, transparent);
+  --shadow-raised-v: 0 12px 28px color-mix(in srgb, var(--ink) 8%, transparent), 0 2px 4px color-mix(in srgb, var(--ink) 4%, transparent);
+  --dur-fast: 120ms;
+  --dur-normal: 220ms;
+  --dur-slow: 320ms;
   color-scheme: light;
 }
 
 .dark {
-  --canvas: #0f172a;
-  --surface: #1e293b;
-  --muted: #273449;
-  --line: #334155;
-  --ink: #f1f5f9;
-  --ink-2: #cbd5e1;
-  --ink-3: #64748b;
-  --accent-soft: #1e3a5f;
+  --shadow-soft-v: 0 4px 12px rgb(0 0 0 / 0.22);
+  --shadow-raised-v: 0 10px 24px rgb(0 0 0 / 0.4);
   color-scheme: dark;
 }
 
@@ -58,50 +103,72 @@ body {
   color: var(--ink);
   font-family: var(--font-sans);
   font-size: 14px;
+  letter-spacing: -0.005em;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   user-select: none;
 }
 input, textarea, select, .selectable { user-select: text; }
-.num { font-variant-numeric: tabular-nums; }
+h1, h2, h3 { letter-spacing: -0.02em; }
+
+/* Prices, totals and KPIs never jitter. */
+.num, .money, input[type="number"], table td { font-variant-numeric: tabular-nums; }
+
+/* Brand gradient surfaces (primary CTA, hero, totals). */
+.bg-brand-gradient { background-image: linear-gradient(135deg, var(--grad-from), var(--grad-to)); }
+.bg-hero-gradient { background-image: linear-gradient(135deg, var(--hero-from), var(--hero-to)); }
+.text-brand-gradient {
+  background-image: linear-gradient(135deg, var(--grad-from), var(--grad-to));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+/* Subtle glow behind hero surfaces. */
+.hero-glow { position: relative; isolation: isolate; }
+.hero-glow::before {
+  content: "";
+  position: absolute;
+  inset: -40% -10% auto auto;
+  width: 60%;
+  aspect-ratio: 1;
+  border-radius: 999px;
+  background: radial-gradient(circle, rgb(255 255 255 / 0.22), transparent 65%);
+  z-index: -1;
+  pointer-events: none;
+}
 
 /* Thin, quiet scrollbars */
 * { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 
-:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
+:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 1px; }
 
 @media print {
   body { background: #fff; }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
+}
+
+@keyframes pg-fade-up {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes pg-scale-in {
+  from { opacity: 0; transform: scale(0.97) translateY(4px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+@keyframes pg-slide-in-right {
+  from { opacity: 0; transform: translateX(24px); }
+  to { opacity: 1; transform: translateX(0); }
+}
 @keyframes rp-float {
   0%, 100% { transform: translateY(0px); }
   50% { transform: translateY(-6px); }
 }
 
-@keyframes rp-fade-up {
-  from { opacity: 0; transform: translateY(10px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
-@keyframes rp-wave {
-  0%, 100% { transform: rotate(0deg); }
-  25% { transform: rotate(-14deg); }
-  50% { transform: rotate(8deg); }
-  75% { transform: rotate(-10deg); }
-}
-
-@keyframes rp-blink {
-  0%, 92%, 100% { transform: scaleY(1); }
-  96% { transform: scaleY(0.1); }
-}
-
-@keyframes rp-flame {
-  0%, 100% { transform: scaleY(1) scaleX(1); opacity: 0.95; }
-  50% { transform: scaleY(1.22) scaleX(0.92); opacity: 1; }
-}
-
+.animate-pg-fade-up, .animate-rp-fade-up { animation: pg-fade-up var(--dur-slow) var(--ease-premium) both; }
+.animate-pg-scale-in { animation: pg-scale-in var(--dur-normal) var(--ease-premium) both; }
+.animate-pg-slide-in { animation: pg-slide-in-right var(--dur-slow) var(--ease-premium) both; }
 .animate-rp-float { animation: rp-float 4.5s ease-in-out infinite; }
-.animate-rp-fade-up { animation: rp-fade-up 0.45s cubic-bezier(0.16, 1, 0.3, 1) both; }
-.animate-rp-wave { transform-origin: 42px 92px; animation: rp-wave 2.6s ease-in-out infinite; }
-.animate-rp-blink { transform-origin: center 54px; animation: rp-blink 4.2s ease-in-out infinite; }
-.animate-rp-flame { transform-origin: top center; animation: rp-flame 0.14s ease-in-out infinite; }
+.transition-premium { transition-duration: var(--dur-normal); transition-timing-function: var(--ease-premium); }

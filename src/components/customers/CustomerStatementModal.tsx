@@ -1,10 +1,10 @@
 import { useMemo, useState } from "react";
 import { Copy, FileText, Printer } from "lucide-react";
 import { Badge, Button, cx, Input, Modal } from "../ui";
-import { formatDate, formatMoney, PAYMENT_LABELS } from "../../services/format";
+import { formatDate, formatMoney, paymentLabel } from "../../services/format";
 import { printHtmlViaWindow, saveStatementPdf } from "../../services/printDialog";
 import { notify } from "../../stores/useToastStore";
-import type { CustomerRecord } from "../../services/customers";
+import { saleDue, type CustomerRecord } from "../../services/customers";
 import type { ShopProfile } from "../../types";
 
 type RangePreset = "all" | "this_month" | "last_month" | "custom";
@@ -93,7 +93,7 @@ export function CustomerStatementModal({
       "Bills:",
       ...filteredBills.slice(0, 20).map(
         (b) =>
-          `• #${b.billNumber} (${formatDate(b.createdAt, shop.locale)}) — ${money(b.totalAmount)} [${PAYMENT_LABELS[b.paymentMethod]}]`,
+          `• #${b.billNumber} (${formatDate(b.createdAt, shop.locale)}) — ${money(b.totalAmount)} [${paymentLabel(String(b.paymentMethod))}]`,
       ),
     ];
     return lines.join("\n");
@@ -124,7 +124,7 @@ export function CustomerStatementModal({
         bills: filteredBills.map((b) => ({
           billNumber: b.billNumber,
           date: formatDate(b.createdAt, shop.locale),
-          paymentLabel: PAYMENT_LABELS[b.paymentMethod] ?? b.paymentMethod,
+          paymentLabel: paymentLabel(String(b.paymentMethod)),
           amount: money(b.totalAmount),
         })),
       });
@@ -143,7 +143,7 @@ export function CustomerStatementModal({
         <tr>
           <td>#${escapeHtml(b.billNumber)}</td>
           <td>${escapeHtml(formatDate(b.createdAt, shop.locale))}</td>
-          <td>${escapeHtml(PAYMENT_LABELS[b.paymentMethod])}</td>
+          <td>${escapeHtml(paymentLabel(String(b.paymentMethod)))}</td>
           <td style="text-align:right;font-weight:600;">${escapeHtml(money(b.totalAmount))}</td>
         </tr>`,
       )
@@ -320,8 +320,9 @@ export function CustomerStatementModal({
                     <td className="num px-3 py-2 font-medium text-ink">#{b.billNumber}</td>
                     <td className="px-3 py-2 text-ink-2">{formatDate(b.createdAt, shop.locale)}</td>
                     <td className="px-3 py-2">
-                      <Badge tone={b.paymentMethod === "credit" ? "amber" : "neutral"}>
-                        {PAYMENT_LABELS[b.paymentMethod]}
+                      <Badge tone={saleDue(b) > 0 ? "amber" : "neutral"}>
+                        {paymentLabel(String(b.paymentMethod))}
+                        {saleDue(b) > 0 && saleDue(b) < b.totalAmount ? ` · Due ${money(saleDue(b))}` : ""}
                       </Badge>
                     </td>
                     <td className="num px-3 py-2 text-right font-semibold text-ink">{money(b.totalAmount)}</td>

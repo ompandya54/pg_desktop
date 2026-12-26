@@ -1,12 +1,11 @@
 import { useState } from "react";
 import { Store } from "lucide-react";
-import { doc, setDoc } from "firebase/firestore";
 import { Button, Field, Input, Select } from "../ui";
 import { useAuthStore } from "../../stores/useAuthStore";
 import { useShopStore } from "../../stores/useShopStore";
 import { notify } from "../../stores/useToastStore";
-import { getFirebaseDb } from "../../services/firebase";
-import { detectLocaleDefaults } from "../../services/locale";
+import { detectCountryCode } from "../../services/locale";
+import { ALL_PRESETS, applyPreset, presetById, presetForCountry } from "../../services/regions";
 
 const BUSINESS_TYPES = [
   "Retail Store",
@@ -20,38 +19,31 @@ const BUSINESS_TYPES = [
   "Other",
 ];
 
-const CURRENCIES = [
-  { code: "INR", symbol: "₹", locale: "en-IN", label: "INR (₹)" },
-  { code: "USD", symbol: "$", locale: "en-US", label: "USD ($)" },
-  { code: "EUR", symbol: "€", locale: "en-IE", label: "EUR (€)" },
-  { code: "GBP", symbol: "£", locale: "en-GB", label: "GBP (£)" },
-  { code: "AED", symbol: "د.إ", locale: "en-AE", label: "AED (د.إ)" },
-  { code: "SAR", symbol: "﷼", locale: "en-SA", label: "SAR (﷼)" },
-  { code: "SGD", symbol: "S$", locale: "en-SG", label: "SGD (S$)" },
-];
-
 export function ShopSetupModal() {
   const user = useAuthStore((s) => s.user);
   const markShopSetupCompleted = useAuthStore((s) => s.markShopSetupCompleted);
   const { profile, save } = useShopStore();
 
   const isDefaultProfile = !profile || profile.name === "Your Shop Name";
-  const detected = detectLocaleDefaults();
+  const detected = presetForCountry(isDefaultProfile ? detectCountryCode() : profile?.countryCode || detectCountryCode());
 
   const [ownerName, setOwnerName] = useState(profile?.ownerName || user?.displayName || "");
-  const [shopName, setShopName] = useState(profile?.name === "Your Shop Name" ? "" : profile?.name || "");
+  const [shopName, setShopName] = useState(isDefaultProfile ? "" : profile?.name || "");
   const [phone, setPhone] = useState(profile?.phone || "");
   const [email, setEmail] = useState(profile?.email || user?.email || "");
   const [businessType, setBusinessType] = useState(profile?.businessType || "Retail Store");
   const [address, setAddress] = useState(profile?.address || "");
-  const [currencyCode, setCurrencyCode] = useState(
-    isDefaultProfile ? detected.currencyCode : profile?.currencyCode || detected.currencyCode,
-  );
+  const [regionId, setRegionId] = useState(ALL_PRESETS.some((p) => p.id === detected.id) ? detected.id : "usa");
+  const region = presetById(regionId) ?? detected;
   const [taxRate, setTaxRate] = useState(String(profile?.taxRate ?? 0));
-  const [taxLabel, setTaxLabel] = useState(
-    isDefaultProfile ? detected.taxLabel : profile?.taxLabel || detected.taxLabel,
-  );
+  const [taxLabel, setTaxLabel] = useState(isDefaultProfile ? region.taxLabel : profile?.taxLabel || region.taxLabel);
   const [saving, setSaving] = useState(false);
+
+  const onRegion = (id: string) => {
+    setRegionId(id);
+    const next = presetById(id);
+    if (next) setTaxLabel(next.taxLabel);
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -59,53 +51,23 @@ export function ShopSetupModal() {
       notify.error("Please fill Owner Name, Shop Name, and Phone Number.");
       return;
     }
-    const curr = CURRENCIES.find((c) => c.code === currencyCode) || CURRENCIES[0];
+    if (!profile) return;
     const parsedTax = Math.max(0, Math.min(100, Number(taxRate) || 0));
-
     setSaving(true);
     try {
-      const updated = await save({
-        ...(profile || {
-          taxId: "",
-          footerMessage: "Thank you for shopping with us! Visit again.",
-          taxInclusive: false,
-          logoPath: null,
-          hideStoreNameWithLogo: false,
-          showOrderTokenSlip: false,
-          paperWidth: "58mm",
-          stockPolicy: "warn",
-        }),
+      await save({
+        ...profile,
+        ...applyPreset(region),
         ownerName: ownerName.trim(),
         name: shopName.trim(),
         phone: phone.trim(),
         email: email.trim(),
         businessType,
         address: address.trim(),
-        currencyCode: curr.code,
-        currencySymbol: curr.symbol,
-        locale: curr.locale,
         taxRate: parsedTax,
-        taxLabel: taxLabel.trim() || "Tax",
+        taxLabel: taxLabel.trim() || region.taxLabel,
+        footerMessage: profile.footerMessage || "Thank you for shopping with us! Visit again.",
       });
-
-      if (user?.uid) {
-        try {
-          await setDoc(
-            doc(getFirebaseDb(), "desktop_users", user.uid),
-            {
-              email: user.email,
-              displayName: ownerName.trim(),
-              desktopShopName: updated.name,
-              desktopBusinessType: businessType,
-              updatedAt: new Date().toISOString(),
-            },
-            { merge: true },
-          );
-        } catch {
-          // Offline-safe: local SQLite already saved; cloud sync will pick it up later.
-        }
-      }
-
       await markShopSetupCompleted();
       notify.success("Shop setup saved! You are ready to bill.");
     } catch (err) {
@@ -179,11 +141,11 @@ export function ShopSetupModal() {
                 ))}
               </Select>
             </Field>
-            <Field label="Currency">
-              <Select value={currencyCode} onChange={(e) => setCurrencyCode(e.target.value)}>
-                {CURRENCIES.map((c) => (
-                  <option key={c.code} value={c.code}>
-                    {c.label}
+            <Field label="Region (currency & tax)">
+              <Select value={regionId} onChange={(e) => onRegion(e.target.value)}>
+                {ALL_PRESETS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
                   </option>
                 ))}
               </Select>
@@ -199,7 +161,7 @@ export function ShopSetupModal() {
           </Field>
 
           <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="Tax Label (e.g. GST / VAT)">
+            <Field label={`Tax Label (e.g. ${region.taxLabel})`}>
               <Input value={taxLabel} onChange={(e) => setTaxLabel(e.target.value)} placeholder="GST" />
             </Field>
             <Field label="Default Tax Rate (%)">

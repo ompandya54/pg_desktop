@@ -1,33 +1,50 @@
 import { describe, expect, it } from "vitest";
-import { computeTotals, lineTotal, parseQuickCodeInput, round2 } from "./billing";
+import { billTotals, lineTotal, parseQuickCodeInput, round2 } from "./billing";
 
-// Same cases as src-tauri/src/billing.rs so the preview never disagrees with the saved sale.
-describe("billing (mirror of billing.rs)", () => {
+const shop = (taxRate: number, taxInclusive = false, chargesTaxExcluded = true) => ({ taxRate, taxInclusive, chargesTaxExcluded });
+const flat = (value: number) => ({ kind: "flat" as const, value });
+
+// Same math as the backend billMath.js and src-tauri/src/billing.rs.
+describe("billing preview", () => {
   it("exclusive tax after discount", () => {
-    const lines = [lineTotal(100, 2), lineTotal(250, 1), lineTotal(50, 2)];
-    expect(computeTotals(lines, { kind: "flat", value: 50 }, 10, false)).toEqual({ subtotal: 550, discount: 50, tax: 50, total: 550 });
+    const t = billTotals([{ quantity: 2, unitPrice: 100 }, { quantity: 1, unitPrice: 250 }, { quantity: 2, unitPrice: 50 }], flat(50), shop(10));
+    expect([t.subtotal, t.discount, t.tax, t.total]).toEqual([550, 50, 50, 550]);
   });
 
   it("inclusive tax is extracted", () => {
-    const t = computeTotals([118], { kind: "flat", value: 0 }, 18, true);
-    expect(t.total).toBe(118);
-    expect(t.tax).toBe(18);
+    const t = billTotals([{ quantity: 1, unitPrice: 118 }], flat(0), shop(18, true));
+    expect([t.total, t.tax]).toEqual([118, 18]);
   });
 
   it("percent discount and rounding", () => {
-    const t = computeTotals([lineTotal(33.33, 3)], { kind: "percent", value: 10 }, 5, false);
-    expect(t).toEqual({ subtotal: 99.99, discount: 10, tax: 4.5, total: 94.49 });
+    const t = billTotals([{ quantity: 3, unitPrice: 33.33 }], { kind: "percent", value: 10 }, shop(5));
+    expect([t.subtotal, t.discount, t.tax, t.total]).toEqual([99.99, 10, 4.5, 94.49]);
+  });
+
+  it("per-item tax and taxed packaging", () => {
+    const t = billTotals(
+      [{ quantity: 1, unitPrice: 200, taxRate: 18 }, { quantity: 2, unitPrice: 50 }],
+      { kind: "percent", value: 10 },
+      shop(5, false, false),
+      20,
+    );
+    expect([t.subtotal, t.discount, t.packaging, t.tax, t.total]).toEqual([300, 30, 20, 37.9, 327.9]);
+  });
+
+  it("packaging is untaxed by default", () => {
+    const t = billTotals([{ quantity: 1, unitPrice: 100 }], flat(0), shop(5), 10);
+    expect([t.tax, t.total]).toEqual([5, 115]);
   });
 
   it("never negative", () => {
-    expect(computeTotals([20], { kind: "flat", value: 500 }, 0, false)).toEqual({ subtotal: 20, discount: 20, tax: 0, total: 0 });
-    expect(computeTotals([20], { kind: "flat", value: -5 }, 0, false).discount).toBe(0);
+    const t = billTotals([{ quantity: 1, unitPrice: 20 }], flat(500), shop(0));
+    expect([t.subtotal, t.discount, t.tax, t.total]).toEqual([20, 20, 0, 0]);
+    expect(billTotals([{ quantity: 1, unitPrice: 20 }], flat(-5), shop(0)).discount).toBe(0);
   });
 
-  it("round2 matches Rust half-away-from-zero", () => {
+  it("round2 and lineTotal", () => {
     expect(round2(1.005)).toBe(1.01);
-    expect(round2(-1.005)).toBe(-1.01);
-    expect(round2(-0.001)).toBe(0);
+    expect(lineTotal(33.33, 3)).toBe(99.99);
   });
 
   it("parseQuickCodeInput parses code and optional *qty", () => {

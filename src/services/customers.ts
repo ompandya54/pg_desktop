@@ -1,4 +1,14 @@
-import type { SaleRecord } from "../types";
+import type { KhataSummary, SaleRecord } from "../types";
+import { isCreditMode } from "./billMath";
+
+/** What is still owed on one bill (khata debit), with the legacy part-paid fallback. */
+export function saleDue(sale: SaleRecord): number {
+  if (sale.isVoided) return 0;
+  if (sale.khataDueAmount !== undefined && sale.khataDueAmount !== null && (sale.khataDueAmount > 0 || !isCreditMode(String(sale.paymentMethod)))) {
+    return sale.khataDueAmount;
+  }
+  return isCreditMode(String(sale.paymentMethod)) ? Math.max(0, sale.totalAmount - (sale.paidAmount ?? 0)) : 0;
+}
 
 export interface CustomerRecord {
   id: string;
@@ -47,7 +57,14 @@ export function matchesCustomerQuery(customer: Pick<CustomerRecord, "name" | "ph
  * Customers with a phone number are keyed by normalized phone; otherwise by normalized name.
  * Blank walk-in sales (no name and no phone) are excluded.
  */
-export function groupCustomersFromSales(sales: SaleRecord[]): CustomerRecord[] {
+const keyOf = (name: string, phone: string) => (phone.trim() ? `p:${normalizePhone(phone)}` : `n:${normalizeName(name)}`);
+
+/**
+ * With `khata`, a customer's due is their khata balance (bills on credit minus
+ * payments received), exactly like the mobile Khata Book; customers who only
+ * have khata entries (e.g. added on the phone) are listed too.
+ */
+export function groupCustomersFromSales(sales: SaleRecord[], khata?: KhataSummary[]): CustomerRecord[] {
   const ordered = [...sales].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const map = new Map<string, CustomerRecord>();
 
@@ -58,8 +75,8 @@ export function groupCustomersFromSales(sales: SaleRecord[]): CustomerRecord[] {
 
     const key = rawPhone ? `p:${normalizePhone(rawPhone)}` : `n:${normalizeName(rawName)}`;
     const existing = map.get(key);
-    const isCredit = sale.paymentMethod === "credit";
-    const dueForBill = isCredit ? Math.max(0, sale.totalAmount - (sale.paidAmount ?? 0)) : 0;
+    if (sale.isVoided) continue;
+    const dueForBill = saleDue(sale);
     if (!existing) {
       map.set(key, {
         id: key,
@@ -83,6 +100,30 @@ export function groupCustomersFromSales(sales: SaleRecord[]): CustomerRecord[] {
       // Keep the most recent real name if the newest bill only had a phone.
       if (rawName && existing.name === existing.phone) {
         existing.name = rawName;
+      }
+    }
+  }
+
+  if (khata) {
+    for (const c of map.values()) c.creditAmount = 0;
+    for (const k of khata) {
+      const key = keyOf(k.customerName, k.customerPhone);
+      const c = map.get(key);
+      if (c) {
+        c.creditAmount = Math.max(0, k.dueBalance);
+        if (k.customerName.trim() && c.name === c.phone) c.name = k.customerName.trim();
+      } else if (k.dueBalance > 0.004 || k.entryCount > 0) {
+        map.set(key, {
+          id: key,
+          name: k.customerName.trim() || k.customerPhone,
+          phone: k.customerPhone.trim(),
+          bills: [],
+          billCount: 0,
+          totalSpent: 0,
+          creditAmount: Math.max(0, k.dueBalance),
+          creditCount: 0,
+          lastBillAt: k.lastTransactionDate,
+        });
       }
     }
   }

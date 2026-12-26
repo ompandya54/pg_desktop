@@ -11,7 +11,7 @@ use base64::Engine;
 use serde::Serialize;
 use tauri::{Emitter, State};
 
-use crate::db::{categories, customers, printers, products, sales, shop, sync, Db};
+use crate::db::{categories, customers, held_orders, khata, printers, products, sales, shop, sync, tables, Db};
 use crate::error::{AppError, AppResult};
 use crate::models::*;
 use crate::printer::{self, escpos};
@@ -123,7 +123,7 @@ pub fn compress_to_jpeg_base64(img: &image::DynamicImage) -> AppResult<String> {
 }
 
 /// Import an image: saves a crisp 512px PNG locally and returns both `relPath`
-/// and a compressed <= 400px JPEG `imageBase64` for Firebase Spark sync.
+/// and a compressed <= 400px JPEG `imageBase64` (small enough to sync).
 #[tauri::command]
 pub async fn import_image_bundle(
     state: State<'_, AppState>,
@@ -230,10 +230,92 @@ pub async fn get_sale(state: State<'_, AppState>, id: String) -> Cmd<SaleRecord>
 }
 
 #[tauri::command]
-pub async fn update_sale_payment(state: State<'_, AppState>, id: String, payment_method: String) -> Cmd<SaleRecord> {
-    let sale = state.db.transaction(|tx| sales::update_sale_payment(tx, &id, &payment_method))?;
+pub async fn update_sale_payment(
+    state: State<'_, AppState>,
+    id: String,
+    payment_method: String,
+    split_payments: Option<Vec<SplitPayment>>,
+) -> Cmd<SaleRecord> {
+    let splits = split_payments.unwrap_or_default();
+    let sale = state.db.transaction(|tx| sales::update_sale_payment(tx, &id, &payment_method, &splits))?;
     log::info!("Sale {} payment updated to {}", sale.bill_number, sale.payment_method);
     Ok(sale)
+}
+
+#[tauri::command]
+pub async fn void_sale(state: State<'_, AppState>, id: String, restock: bool) -> Cmd<SaleRecord> {
+    let sale = state.db.transaction(|tx| sales::void_sale(tx, &id, restock))?;
+    log::info!("Sale {} voided (restock: {restock})", sale.bill_number);
+    Ok(sale)
+}
+
+#[tauri::command]
+pub async fn delete_sales(state: State<'_, AppState>, ids: Vec<String>) -> Cmd<usize> {
+    state.db.transaction(|tx| sales::delete_sales(tx, &ids))
+}
+
+#[tauri::command]
+pub async fn peek_bill_number(state: State<'_, AppState>) -> Cmd<String> {
+    sales::peek_bill_number(&*state.db.conn()?)
+}
+
+// ---------------------------------------------------------------- khata
+
+#[tauri::command]
+pub async fn list_khata_summaries(state: State<'_, AppState>) -> Cmd<Vec<KhataSummary>> {
+    khata::list_summaries(&*state.db.conn()?)
+}
+
+#[tauri::command]
+pub async fn list_khata_entries(state: State<'_, AppState>, customer_key: String) -> Cmd<Vec<KhataEntry>> {
+    khata::list_entries(&*state.db.conn()?, &customer_key)
+}
+
+#[tauri::command]
+pub async fn save_khata_entry(state: State<'_, AppState>, input: khata::KhataInput) -> Cmd<KhataEntry> {
+    state.db.transaction(|tx| khata::save_entry(tx, &input))
+}
+
+#[tauri::command]
+pub async fn delete_khata_entry(state: State<'_, AppState>, id: String) -> Cmd<()> {
+    state.db.transaction(|tx| khata::delete_entry(tx, &id))
+}
+
+// ------------------------------------------------------ tables & held
+
+#[tauri::command]
+pub async fn list_tables(state: State<'_, AppState>) -> Cmd<Vec<DiningTable>> {
+    tables::list_tables(&*state.db.conn()?)
+}
+
+#[tauri::command]
+pub async fn save_table(state: State<'_, AppState>, table: DiningTable) -> Cmd<DiningTable> {
+    state.db.transaction(|tx| tables::save_table(tx, &table))
+}
+
+#[tauri::command]
+pub async fn delete_table(state: State<'_, AppState>, id: String) -> Cmd<()> {
+    state.db.transaction(|tx| tables::delete_table(tx, &id))
+}
+
+#[tauri::command]
+pub async fn reorder_tables(state: State<'_, AppState>, ids: Vec<String>) -> Cmd<()> {
+    state.db.transaction(|tx| tables::reorder_tables(tx, &ids))
+}
+
+#[tauri::command]
+pub async fn list_held_orders(state: State<'_, AppState>) -> Cmd<Vec<HeldOrder>> {
+    held_orders::list_held(&*state.db.conn()?)
+}
+
+#[tauri::command]
+pub async fn hold_order(state: State<'_, AppState>, order: HeldOrder) -> Cmd<HeldOrder> {
+    state.db.transaction(|tx| held_orders::hold_order(tx, &order))
+}
+
+#[tauri::command]
+pub async fn remove_held_order(state: State<'_, AppState>, id: String) -> Cmd<()> {
+    state.db.transaction(|tx| held_orders::remove_held(tx, &id))
 }
 
 // ------------------------------------------------------------- printers
@@ -341,6 +423,18 @@ pub async fn print_sale(state: State<'_, AppState>, sale_id: String, printer_id:
     Ok(())
 }
 
+/// Print a kitchen order ticket for the given items (new items since the last KOT).
+#[tauri::command]
+pub async fn print_kot(state: State<'_, AppState>, input: escpos::KotInput, printer_id: Option<String>) -> Cmd<()> {
+    if input.items.is_empty() {
+        return Err(AppError::validation("No new items for the kitchen"));
+    }
+    let p = pick_printer(&state.db, printer_id.as_deref())?;
+    let bytes = escpos::kot_ticket(&input, escpos::Paper::parse(&p.paper_width), p.auto_cut);
+    let title = if input.table_or_token.is_empty() { "KOT".to_string() } else { format!("KOT {}", input.table_or_token) };
+    send_blocking(p, title, bytes).await
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrinterStatus {
@@ -395,21 +489,23 @@ pub async fn set_settings_batch(
 }
 
 #[tauri::command]
-pub async fn list_sync_queue(
-    state: State<'_, AppState>,
-    limit: Option<i64>,
-) -> Cmd<Vec<sync::SyncQueueItem>> {
-    state.db.transaction(|tx| sync::list_sync_queue(tx, limit.unwrap_or(200)))
+pub async fn sync_collect_outbox(state: State<'_, AppState>, limit: Option<i64>) -> Cmd<sync::SyncOutbox> {
+    sync::collect_outbox(&*state.db.conn()?, limit.unwrap_or(500))
+}
+
+#[tauri::command]
+pub async fn sync_mark_pushed(state: State<'_, AppState>, ack: sync::PushedAck) -> Cmd<usize> {
+    state.db.transaction(|tx| sync::mark_pushed(tx, &ack))
+}
+
+#[tauri::command]
+pub async fn sync_apply_inbox(state: State<'_, AppState>, inbox: sync::SyncInbox) -> Cmd<sync::ApplyResult> {
+    state.db.transaction(|tx| sync::apply_inbox(tx, &inbox))
 }
 
 #[tauri::command]
 pub async fn count_pending_sync(state: State<'_, AppState>) -> Cmd<i64> {
-    state.db.transaction(|tx| sync::count_pending_sync(tx))
-}
-
-#[tauri::command]
-pub async fn mark_queue_items_synced(state: State<'_, AppState>, ids: Vec<String>) -> Cmd<()> {
-    state.db.transaction(|tx| sync::mark_queue_items_synced(tx, &ids))
+    sync::count_pending(&*state.db.conn()?)
 }
 
 #[tauri::command]
@@ -418,8 +514,9 @@ pub async fn mark_all_dirty(state: State<'_, AppState>) -> Cmd<()> {
 }
 
 #[tauri::command]
-pub async fn apply_sync_pull(state: State<'_, AppState>, payload: sync::SyncPullPayload) -> Cmd<usize> {
-    state.db.transaction(|tx| sync::apply_sync_pull(tx, &payload))
+pub async fn wipe_business_data(state: State<'_, AppState>) -> Cmd<()> {
+    log::warn!("Wiping local business data (account switch)");
+    state.db.transaction(|tx| sync::wipe_business_data(tx))
 }
 
 // ------------------------------------------------ categories & subcategories
@@ -465,7 +562,7 @@ pub async fn delete_subcategory(state: State<'_, AppState>, id: String) -> Cmd<(
     state.db.transaction(|tx| categories::delete_subcategory(tx, &id))
 }
 
-// ------------------------------------------------ customers & FIFO settlement
+// ------------------------------------------------ customers
 
 #[tauri::command]
 pub async fn list_customers(state: State<'_, AppState>) -> Cmd<Vec<customers::CustomerLedger>> {
@@ -486,10 +583,12 @@ pub async fn receive_customer_payment(
     customer_name: String,
     customer_phone: String,
     amount: f64,
+    note: Option<String>,
 ) -> Cmd<customers::SettlementResult> {
+    let note = note.unwrap_or_default();
     state
         .db
-        .transaction(|tx| customers::receive_customer_payment(tx, &customer_name, &customer_phone, amount))
+        .transaction(|tx| customers::receive_customer_payment(tx, &customer_name, &customer_phone, amount, &note))
 }
 
 #[tauri::command]
@@ -527,7 +626,8 @@ pub async fn open_external_url(url: String) -> Cmd<()> {
     #[cfg(target_os = "macos")]
     let status = std::process::Command::new("open").arg(trimmed).status();
     #[cfg(target_os = "windows")]
-    let status = std::process::Command::new("cmd").args(["/C", "start", "", trimmed]).status();
+    // Not `cmd /C start`: cmd treats `&` in query strings as a command separator.
+    let status = std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", trimmed]).status();
     #[cfg(all(unix, not(target_os = "macos")))]
     let status = std::process::Command::new("xdg-open").arg(trimmed).status();
 
@@ -646,6 +746,20 @@ pub async fn save_sales_statement_pdf(
     write_download_pdf(&app, &format!("Sales-Statement-{safe_period}.pdf"), &bytes)
 }
 
+/// Save a downloaded file (e.g. the cloud `.printigobackup`) into Downloads.
+/// Only a plain file name is accepted; the bytes come base64-encoded.
+#[tauri::command]
+pub async fn save_download(app: tauri::AppHandle, filename: String, base64_data: String) -> Cmd<String> {
+    use base64::Engine;
+    let (stem, ext) = filename.rsplit_once('.').unwrap_or((filename.as_str(), "bin"));
+    let ext: String = ext.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect();
+    let name = format!("{}.{}", sanitize_filename_part(stem), if ext.is_empty() { "bin" } else { &ext });
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(base64_data.trim())
+        .map_err(|_| AppError::validation("Invalid file data"))?;
+    write_download_pdf(&app, &name, &bytes)
+}
+
 /// Bind a loopback HTTP listener on `127.0.0.1:<port>` for desktop Google OAuth.
 /// Returns the chosen port immediately and emits `oauth-callback` with the
 /// raw query string when the browser redirects to `/callback?...`.
@@ -680,11 +794,8 @@ pub async fn start_oauth_listener(app: tauri::AppHandle) -> Cmd<u16> {
                 path.split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default()
             };
 
-            let is_payment = query.contains("razorpay_payment_id=");
             let is_error = query.contains("error=");
-            let heading = if is_payment {
-                "Payment successful"
-            } else if is_error {
+            let heading = if is_error {
                 "Cancelled"
             } else {
                 "Sign-in complete"
@@ -692,7 +803,7 @@ pub async fn start_oauth_listener(app: tauri::AppHandle) -> Cmd<u16> {
             let accent = if is_error { "#dc2626" } else { "#059669" };
             let badge = if is_error { "&#10005;" } else { "&#10003;" };
             let html = format!(
-                "<!doctype html><html><head><title>ReceiptPrint - POS — {heading}</title><script>if(window.history&&window.history.replaceState){{window.history.replaceState(null,\"\",\"/callback\");}}setTimeout(function(){{window.location.href=\"receiptprint://return\";}},120);</script></head><body style='font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f8fafc;color:#0f172a'><div style='text-align:center;padding:36px 40px;background:#fff;border-radius:16px;box-shadow:0 8px 30px rgba(0,0,0,0.08);max-width:380px'><div style='width:52px;height:52px;border-radius:999px;background:{accent}1a;color:{accent};display:inline-flex;align-items:center;justify-content:center;font-size:24px;font-weight:700;margin-bottom:14px'>{badge}</div><h2 style='margin:0 0 8px;font-size:20px'>{heading}</h2><p style='margin:0 0 14px;color:#475569;font-size:14px;line-height:1.5'>You should be redirected back to <b>ReceiptPrint - POS</b>.</p><a href='receiptprint://return' style='color:#1976d2;font-size:13px;font-weight:600;text-decoration:none'>Click here if not working</a></div></body></html>"
+                "<!doctype html><html><head><title>Printigo — {heading}</title><script>if(window.history&&window.history.replaceState){{window.history.replaceState(null,\"\",\"/callback\");}}setTimeout(function(){{window.location.href=\"printigo://return\";}},120);</script></head><body style='font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#fffbfb;color:#1f1215'><div style='text-align:center;padding:36px 40px;background:#fff;border-radius:16px;box-shadow:0 8px 30px rgba(0,0,0,0.08);max-width:380px'><div style='width:52px;height:52px;border-radius:999px;background:{accent}1a;color:{accent};display:inline-flex;align-items:center;justify-content:center;font-size:24px;font-weight:700;margin-bottom:14px'>{badge}</div><h2 style='margin:0 0 8px;font-size:20px'>{heading}</h2><p style='margin:0 0 14px;color:#475569;font-size:14px;line-height:1.5'>You should be redirected back to <b>Printigo</b>.</p><a href='printigo://return' style='color:#ea335d;font-size:13px;font-weight:600;text-decoration:none'>Click here if not working</a></div></body></html>"
             );
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

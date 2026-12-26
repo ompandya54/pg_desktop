@@ -5,11 +5,14 @@
 
 pub mod categories;
 pub mod customers;
+pub mod held_orders;
+pub mod khata;
 pub mod printers;
 pub mod products;
 pub mod sales;
 pub mod shop;
 pub mod sync;
+pub mod tables;
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -192,6 +195,128 @@ const MIGRATIONS: &[&str] = &[
     CREATE UNIQUE INDEX idx_sync_queue_entity ON sync_queue (entity_type, entity_id);
     CREATE INDEX idx_sync_queue_created ON sync_queue (created_at);
     "#,
+    // 3 — Printigo backend parity: per-product tax/MRP, split/credit/packaging sales,
+    //     khata ledger, dining tables, held orders, server ids & delete tombstones.
+    //     Local tax rates stay PERCENT (converted to decimals only on the wire).
+    r#"
+    ALTER TABLE products ADD COLUMN mrp       REAL;
+    ALTER TABLE products ADD COLUMN tax_rate  REAL;
+    ALTER TABLE products ADD COLUMN image_url TEXT NOT NULL DEFAULT '';
+    ALTER TABLE products ADD COLUMN server_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE product_variants ADD COLUMN server_id TEXT NOT NULL DEFAULT '';
+    CREATE INDEX idx_products_server ON products (server_id) WHERE server_id <> '';
+
+    ALTER TABLE sales_records ADD COLUMN discount_kind       TEXT NOT NULL DEFAULT 'flat';
+    ALTER TABLE sales_records ADD COLUMN discount_value      REAL NOT NULL DEFAULT 0;
+    ALTER TABLE sales_records ADD COLUMN packaging_charge    REAL NOT NULL DEFAULT 0;
+    ALTER TABLE sales_records ADD COLUMN split_payments_json TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE sales_records ADD COLUMN khata_due_amount    REAL NOT NULL DEFAULT 0;
+    ALTER TABLE sales_records ADD COLUMN table_or_token      TEXT NOT NULL DEFAULT '';
+    ALTER TABLE sales_records ADD COLUMN order_channel       TEXT NOT NULL DEFAULT 'direct';
+    ALTER TABLE sales_records ADD COLUMN external_order_id   TEXT NOT NULL DEFAULT '';
+    ALTER TABLE sales_records ADD COLUMN is_voided           INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE sales_records ADD COLUMN server_id           TEXT NOT NULL DEFAULT '';
+    CREATE INDEX idx_sales_sync ON sales_records (sync_status) WHERE sync_status <> 'synced';
+    -- Another device can briefly hold the same bill number (the cloud renames one
+    -- of them on push), so the local index can no longer be unique.
+    DROP INDEX idx_sales_bill;
+    CREATE INDEX idx_sales_bill ON sales_records (bill_date, bill_number);
+
+    -- Legacy desktop payment methods → Printigo payment modes. Part-paid credit
+    -- bills become a Cash + Credit split, exactly like mobile.
+    UPDATE sales_records SET khata_due_amount = ROUND(MAX(total_amount - paid_amount, 0), 2)
+     WHERE lower(payment_method) = 'credit';
+    UPDATE sales_records
+       SET split_payments_json = json_array(
+             json_object('mode', 'Cash', 'amount', ROUND(paid_amount, 2)),
+             json_object('mode', 'Credit / Due', 'amount', khata_due_amount)),
+           payment_method = 'Split'
+     WHERE lower(payment_method) = 'credit' AND paid_amount > 0.004 AND khata_due_amount > 0.004;
+    UPDATE sales_records SET payment_method = CASE lower(payment_method)
+        WHEN 'cash' THEN 'Cash' WHEN 'card' THEN 'Card' WHEN 'upi' THEN 'UPI / QR'
+        WHEN 'credit' THEN 'Credit / Due' ELSE payment_method END;
+
+    CREATE TABLE khata_entries (
+        id             TEXT PRIMARY KEY,
+        customer_key   TEXT NOT NULL,
+        customer_name  TEXT NOT NULL,
+        customer_phone TEXT NOT NULL DEFAULT '',
+        type           TEXT NOT NULL CHECK (type IN ('debit', 'credit')),
+        amount         REAL NOT NULL,
+        note           TEXT NOT NULL DEFAULT '',
+        bill_number    TEXT NOT NULL DEFAULT '',
+        date           TEXT NOT NULL,
+        updated_at     TEXT NOT NULL,
+        is_deleted     INTEGER NOT NULL DEFAULT 0,
+        sync_status    TEXT NOT NULL DEFAULT 'dirty',
+        server_id      TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX idx_khata_customer ON khata_entries (customer_key, date);
+    CREATE INDEX idx_khata_bill ON khata_entries (bill_number) WHERE bill_number <> '';
+
+    -- Remaining dues of old credit bills become khata debits (one per bill).
+    INSERT INTO khata_entries (id, customer_key, customer_name, customer_phone, type, amount, note,
+                               bill_number, date, updated_at)
+    SELECT 'khata_' || id,
+           CASE WHEN trim(customer_phone) <> '' THEN trim(customer_phone) ELSE lower(trim(customer_name)) END,
+           CASE WHEN trim(customer_name) <> '' THEN trim(customer_name) ELSE trim(customer_phone) END,
+           trim(customer_phone), 'debit', khata_due_amount, 'Bill ' || bill_number, bill_number,
+           created_at, created_at
+      FROM sales_records
+     WHERE khata_due_amount > 0.004 AND (trim(customer_name) <> '' OR trim(customer_phone) <> '');
+
+    CREATE TABLE dining_tables (
+        id               TEXT PRIMARY KEY,
+        name             TEXT NOT NULL,
+        section          TEXT NOT NULL DEFAULT 'Main Hall',
+        seats            INTEGER NOT NULL DEFAULT 4,
+        sort_order       INTEGER NOT NULL DEFAULT 0,
+        status           TEXT NOT NULL DEFAULT 'available',
+        active_bill_json TEXT,
+        printed_kot_json TEXT NOT NULL DEFAULT '{}',
+        kot_count        INTEGER NOT NULL DEFAULT 0,
+        occupied_at      TEXT,
+        note             TEXT NOT NULL DEFAULT '',
+        updated_at       TEXT NOT NULL,
+        is_deleted       INTEGER NOT NULL DEFAULT 0,
+        sync_status      TEXT NOT NULL DEFAULT 'dirty',
+        server_id        TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX idx_tables_sort ON dining_tables (sort_order, name);
+
+    CREATE TABLE held_orders (
+        id              TEXT PRIMARY KEY,
+        tag             TEXT NOT NULL,
+        note            TEXT NOT NULL DEFAULT '',
+        bill_json       TEXT NOT NULL,
+        item_count      REAL NOT NULL DEFAULT 0,
+        estimated_total REAL NOT NULL DEFAULT 0,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL,
+        is_deleted      INTEGER NOT NULL DEFAULT 0,
+        sync_status     TEXT NOT NULL DEFAULT 'dirty',
+        server_id       TEXT NOT NULL DEFAULT ''
+    );
+
+    -- Deletes waiting to be pushed (`/sync/push` deleted: [{ entity, id }]).
+    CREATE TABLE sync_tombstones (
+        entity     TEXT NOT NULL,
+        ref        TEXT NOT NULL,
+        deleted_at TEXT NOT NULL,
+        PRIMARY KEY (entity, ref)
+    );
+
+    -- First contact with the Printigo backend: everything is pushed once.
+    -- Stock history stays local (products carry their current stock instead).
+    UPDATE products        SET sync_status = 'dirty' WHERE sync_status <> 'deleted';
+    UPDATE sales_records   SET sync_status = 'dirty';
+    UPDATE categories      SET sync_status = 'dirty' WHERE sync_status <> 'deleted';
+    UPDATE subcategories   SET sync_status = 'dirty' WHERE sync_status <> 'deleted';
+    UPDATE shop_profile    SET sync_status = 'dirty';
+    UPDATE stock_movements SET sync_status = 'synced';
+    DELETE FROM sync_queue;
+    DELETE FROM app_settings WHERE key LIKE 'sync.%' OR key LIKE 'firebase.%';
+    "#,
 ];
 
 pub struct Db {
@@ -289,25 +414,67 @@ mod tests {
     }
 
     #[test]
-    fn v2_tables_and_sync_queue_work() {
+    fn v3_tables_exist_and_legacy_credit_is_backfilled() {
         let db = Db::open_in_memory().unwrap();
         let conn = db.conn().unwrap();
-        for table in ["customers", "categories", "subcategories", "sync_queue"] {
+        for table in ["customers", "categories", "khata_entries", "dining_tables", "held_orders", "sync_tombstones"] {
             let exists: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
-                    [table],
-                    |r| r.get(0),
-                )
+                .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1", [table], |r| r.get(0))
                 .unwrap();
             assert_eq!(exists, 1, "missing table {table}");
         }
-        sync::enqueue_sync(&conn, "product", "p1", "upsert", r#"{"id":"p1"}"#).unwrap();
-        sync::enqueue_sync(&conn, "product", "p1", "upsert", r#"{"id":"p1","v":2}"#).unwrap();
-        let items = sync::list_sync_queue(&conn, 10).unwrap();
-        assert_eq!(items.len(), 1);
-        assert!(items[0].payload_json.contains("\"v\":2"));
-        sync::mark_queue_items_synced(&conn, &[items[0].id.clone()]).unwrap();
-        assert_eq!(sync::count_pending_sync(&conn).unwrap(), 0);
+        assert_eq!(sync::count_pending(&conn).unwrap(), 0);
+    }
+
+    /// A ReceiptPrint (v2) database with old data upgrades cleanly to v3.
+    #[test]
+    fn v2_database_upgrades_with_backfill() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);").unwrap();
+        for (i, sql) in MIGRATIONS[..2].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.execute("INSERT INTO schema_version (version) VALUES (?1)", [i as i64 + 1]).unwrap();
+        }
+        let sale = |id: &str, bill: &str, method: &str, total: f64, paid: f64, name: &str| {
+            conn.execute(
+                "INSERT INTO sales_records (id, bill_number, bill_date, created_at, customer_name, subtotal, total_amount,
+                    payment_method, items_json, paid_amount, updated_at)
+                 VALUES (?1, ?2, '2026-12-01', '2026-12-01T10:00:00+05:30', ?6, ?4, ?4, ?3, '[]', ?5, '2026-12-01T10:00:00+05:30')",
+                rusqlite::params![id, bill, method, total, paid, name],
+            )
+            .unwrap();
+        };
+        sale("s1", "261201-001", "cash", 100.0, 100.0, "");
+        sale("s2", "261201-002", "credit", 80.0, 0.0, "Ravi");
+        sale("s3", "261201-003", "credit", 90.0, 40.0, "Asha");
+        sale("s4", "261201-004", "upi", 50.0, 50.0, "");
+        migrate(&mut conn).unwrap();
+
+        let row = |id: &str| -> (String, f64, String) {
+            conn.query_row(
+                "SELECT payment_method, khata_due_amount, split_payments_json FROM sales_records WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(row("s1").0, "Cash");
+        assert_eq!(row("s4").0, "UPI / QR");
+        assert_eq!((row("s2").0.as_str(), row("s2").1), ("Credit / Due", 80.0));
+        let s3 = row("s3");
+        assert_eq!((s3.0.as_str(), s3.1), ("Split", 50.0));
+        let splits: serde_json::Value = serde_json::from_str(&s3.2).unwrap();
+        assert_eq!(splits, serde_json::json!([{ "mode": "Cash", "amount": 40.0 }, { "mode": "Credit / Due", "amount": 50.0 }]));
+
+        let dues: Vec<(String, f64)> = conn
+            .prepare("SELECT customer_key, amount FROM khata_entries WHERE type = 'debit' ORDER BY customer_key")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(dues, vec![("asha".to_string(), 50.0), ("ravi".to_string(), 80.0)]);
+        // Everything goes up once on first sync.
+        assert_eq!(sync::count_pending(&conn).unwrap(), 4 + 2);
     }
 }

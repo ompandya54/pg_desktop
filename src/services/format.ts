@@ -1,3 +1,4 @@
+import { normalizePaymentMode } from "./billMath";
 // Currency / number / date helpers (mirrors currency_utils.dart + locale_utils.dart).
 
 /** Adds a trailing space for multi-letter symbols (AED, Rs, RM …). */
@@ -59,11 +60,22 @@ export function isoDay(d: Date): string {
 }
 
 export const PAYMENT_LABELS: Record<string, string> = {
+  Cash: "Cash",
+  Card: "Card",
+  "UPI / QR": "UPI / QR",
+  Split: "Split",
+  "Credit / Due": "Due",
+  // Bills saved before v3 / by older devices.
   cash: "Cash",
   card: "Card",
-  upi: "UPI / Online",
+  upi: "UPI / QR",
   credit: "Due",
 };
+
+/** Display label for any stored payment mode. */
+export function paymentLabel(mode: string): string {
+  return PAYMENT_LABELS[mode] ?? PAYMENT_LABELS[normalizePaymentMode(mode)] ?? mode;
+}
 
 export function displayItemName(name: string, variantName: string | null | undefined): string {
   return variantName && variantName.trim() ? `${name} (${variantName.trim()})` : name;

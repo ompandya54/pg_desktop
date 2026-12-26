@@ -421,7 +421,7 @@ function sampleSale(): SaleRecord {
     taxInclusive: false,
     taxAmount: 0,
     totalAmount: 100,
-    paymentMethod: "cash",
+    paymentMethod: "Cash",
     shop: { name: "TEST PRINT", address: "Print dialog working", phone: "", taxId: "", footerMessage: "PRINT SUCCESS", currencySymbol: "", hideStoreNameWithLogo: false, showOrderTokenSlip: false },
   };
 }

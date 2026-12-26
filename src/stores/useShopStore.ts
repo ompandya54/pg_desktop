@@ -1,8 +1,7 @@
 // Mirrors shop_provider.dart.
 import { create } from "zustand";
 import { api } from "../services/api";
-import { syncDesktopUserOverview } from "../services/sync";
-import { useAuthStore } from "./useAuthStore";
+import { useSyncStore } from "./useSyncStore";
 import type { ShopProfile } from "../types";
 
 interface ShopState {
@@ -35,15 +34,7 @@ export const useShopStore = create<ShopState>((set, get) => ({
   save: async (p) => {
     const profile = await api.saveShopProfile(p);
     set({ profile, logoUrl: await loadLogo(profile) });
-    const user = useAuthStore.getState().user;
-    if (user?.uid) {
-      void syncDesktopUserOverview({
-        uid: user.uid,
-        email: user.email,
-        displayName: user.displayName,
-        shop: profile,
-      });
-    }
+    useSyncStore.getState().scheduleSync();
     return profile;
   },
   setLogo: async (sourcePath) => {

@@ -2584,6 +2584,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 
 [[package]]
+name = "printigo-desktop"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "btleplug",
+ "chrono",
+ "futures",
+ "image",
+ "log",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serialport",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-deep-link",
+ "tauri-plugin-dialog",
+ "tauri-plugin-log",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2642,33 +2669,6 @@ name = "raw-window-handle"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
-
-[[package]]
-name = "receipt-print-desktop"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "btleplug",
- "chrono",
- "futures",
- "image",
- "log",
- "regex",
- "rusqlite",
- "serde",
- "serde_json",
- "serialport",
- "tauri",
- "tauri-build",
- "tauri-plugin-deep-link",
- "tauri-plugin-dialog",
- "tauri-plugin-log",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "uuid",
- "windows-sys 0.59.0",
-]
 
 [[package]]
 name = "redox_syscall"

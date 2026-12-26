@@ -72,7 +72,7 @@ static SCAN: Mutex<()> = Mutex::const_new(());
 fn ble_err(e: btleplug::Error) -> AppError {
     match e {
         btleplug::Error::PermissionDenied => {
-            AppError::Printer("Bluetooth permission denied. Allow Bluetooth access for ReceiptPrint - POS in system settings.".into())
+            AppError::Printer("Bluetooth permission denied. Allow Bluetooth access for Printigo in system settings.".into())
         }
         btleplug::Error::NoAdapterAvailable => no_adapter(),
         btleplug::Error::DeviceNotFound | btleplug::Error::NotConnected => {

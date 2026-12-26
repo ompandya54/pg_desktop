@@ -6,8 +6,9 @@ import { App } from "./app/App";
 import { ErrorBoundary } from "./app/ErrorBoundary";
 import { applyTheme, useThemeStore } from "./stores/useThemeStore";
 
-const themeState = useThemeStore.getState();
-applyTheme(themeState.mode, themeState.preset);
+// Paint the cached theme before React mounts (no flash), then confirm it from SQLite.
+applyTheme(useThemeStore.getState().preset);
+void useThemeStore.getState().hydrate();
 void attachConsole().catch(() => {});
 
 // Don't let the webview's default context menu / reload shortcuts get in the cashier's way.

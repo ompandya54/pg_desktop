@@ -14,7 +14,8 @@ use crate::models::{
 pub const MANUAL_REASONS: &[&str] = &["restock", "adjustment", "damage", "return"];
 
 const PRODUCT_COLS: &str = "id, name, sku, barcode, price, cost_price, category, sub_category, unit, \
-     image_path, image_base64, track_inventory, stock_qty, low_stock_threshold, is_active, created_at, updated_at";
+     image_path, image_base64, track_inventory, stock_qty, low_stock_threshold, is_active, created_at, updated_at, \
+     mrp, tax_rate, image_url, server_id";
 
 fn product_from_row(r: &Row) -> rusqlite::Result<Product> {
     Ok(Product {
@@ -36,11 +37,15 @@ fn product_from_row(r: &Row) -> rusqlite::Result<Product> {
         created_at: r.get(15)?,
         updated_at: r.get(16)?,
         variants: vec![],
+        mrp: r.get(17)?,
+        tax_rate: r.get(18)?,
+        image_url: r.get(19)?,
+        server_id: r.get(20)?,
     })
 }
 
 const VARIANT_COLS: &str =
-    "id, product_id, name, sku, barcode, price, cost_price, stock_qty, low_stock_threshold";
+    "id, product_id, name, sku, barcode, price, cost_price, stock_qty, low_stock_threshold, server_id";
 
 fn variant_from_row(r: &Row) -> rusqlite::Result<ProductVariant> {
     Ok(ProductVariant {
@@ -53,6 +58,7 @@ fn variant_from_row(r: &Row) -> rusqlite::Result<ProductVariant> {
         cost_price: r.get(6)?,
         stock_qty: r.get(7)?,
         low_stock_threshold: r.get(8)?,
+        server_id: r.get(9)?,
     })
 }
 
@@ -183,6 +189,16 @@ fn validate_input(conn: &Connection, input: &ProductInput) -> AppResult<()> {
     if !finite_non_neg(input.stock_qty) || !finite_non_neg(input.low_stock_threshold) {
         return Err(AppError::validation("Stock values must be zero or more"));
     }
+    if let Some(rate) = input.tax_rate {
+        if !(rate.is_finite() && (0.0..=100.0).contains(&rate)) {
+            return Err(AppError::validation("Tax rate must be between 0 and 100 %"));
+        }
+    }
+    if let Some(mrp) = input.mrp {
+        if !finite_non_neg(mrp) {
+            return Err(AppError::validation("MRP must be zero or more"));
+        }
+    }
     let mut seen_names = HashSet::new();
     for v in &input.variants {
         if v.name.trim().is_empty() {
@@ -245,24 +261,27 @@ pub fn upsert_product(conn: &Connection, input: &ProductInput) -> AppResult<Prod
         conn.execute(
             "UPDATE products SET name=?2, sku=?3, barcode=?4, price=?5, cost_price=?6, category=?7,
                 sub_category=?8, unit=?9, image_path=?10, image_base64=?11, track_inventory=?12, stock_qty=?13,
-                low_stock_threshold=?14, is_active=?15, updated_at=?16, sync_status='dirty'
+                low_stock_threshold=?14, is_active=?15, updated_at=?16, mrp=?17, tax_rate=?18, image_url=?19,
+                sync_status='dirty'
              WHERE id=?1",
             params![
                 id, input.name.trim(), input.sku.trim(), input.barcode.trim(), input.price,
                 input.cost_price, category, input.sub_category.trim(), unit, input.image_path,
-                input.image_base64, input.track_inventory, base_stock, input.low_stock_threshold, input.is_active, now
+                input.image_base64, input.track_inventory, base_stock, input.low_stock_threshold, input.is_active, now,
+                input.mrp, input.tax_rate, input.image_url.trim()
             ],
         )?;
     } else {
         conn.execute(
             "INSERT INTO products (id, name, sku, barcode, price, cost_price, category, sub_category,
                 unit, image_path, image_base64, track_inventory, stock_qty, low_stock_threshold, is_active,
-                created_at, updated_at, sync_status)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?16,'dirty')",
+                created_at, updated_at, mrp, tax_rate, image_url, sync_status)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?16,?17,?18,?19,'dirty')",
             params![
                 id, input.name.trim(), input.sku.trim(), input.barcode.trim(), input.price,
                 input.cost_price, category, input.sub_category.trim(), unit, input.image_path,
-                input.image_base64, input.track_inventory, base_stock, input.low_stock_threshold, input.is_active, now
+                input.image_base64, input.track_inventory, base_stock, input.low_stock_threshold, input.is_active, now,
+                input.mrp, input.tax_rate, input.image_url.trim()
             ],
         )?;
     }
@@ -302,9 +321,7 @@ pub fn upsert_product(conn: &Connection, input: &ProductInput) -> AppResult<Prod
         }
     }
 
-    let saved = get_product(conn, &id)?;
-    sync::enqueue_sync(conn, "product", &id, "upsert", &serde_json::to_string(&saved)?)?;
-    Ok(saved)
+    get_product(conn, &id)
 }
 
 fn upsert_variant(conn: &Connection, product_id: &str, vid: &str, v: &VariantInput, sort: i64) -> AppResult<()> {
@@ -341,16 +358,21 @@ pub fn delete_products(conn: &Connection, ids: &[String]) -> AppResult<DeleteOut
             [id],
             |r| r.get(0),
         )?;
+        let server_id: String = conn
+            .query_row("SELECT server_id FROM products WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?
+            .unwrap_or_default();
         if sold {
+            // Kept (hidden) so old receipts still resolve; the cloud copy is deleted.
             out.archived += conn.execute(
-                "UPDATE products SET is_deleted = 1, is_active = 0, updated_at = ?2, sync_status = 'deleted' WHERE id = ?1",
+                "UPDATE products SET is_deleted = 1, is_active = 0, updated_at = ?2, sync_status = 'synced' WHERE id = ?1",
                 params![id, now_rfc3339()],
             )?;
         } else {
             conn.execute("DELETE FROM stock_movements WHERE product_id = ?1", [id])?;
             out.deleted += conn.execute("DELETE FROM products WHERE id = ?1", [id])?;
         }
-        sync::enqueue_sync(conn, "product", id, "delete", "")?;
+        sync::add_tombstone(conn, "product", if server_id.is_empty() { id } else { &server_id })?;
     }
     Ok(out)
 }
@@ -363,9 +385,6 @@ pub fn set_products_active(conn: &Connection, ids: &[String], active: bool) -> A
             "UPDATE products SET is_active = ?2, updated_at = ?3, sync_status = 'dirty' WHERE id = ?1 AND is_deleted = 0",
             params![id, active, now],
         )?;
-        if let Ok(p) = get_product(conn, id) {
-            sync::enqueue_sync(conn, "product", id, "upsert", &serde_json::to_string(&p)?)?;
-        }
     }
     Ok(n)
 }
@@ -403,7 +422,6 @@ fn insert_movement(
             m.reason, m.reference_id, m.note, m.created_at
         ],
     )?;
-    sync::enqueue_sync(conn, "stock_movement", &m.id, "upsert", &serde_json::to_string(&m)?)?;
     Ok(m)
 }
 
@@ -446,27 +464,17 @@ pub fn apply_stock_change(
             -delta
         )));
     }
-    let now = now_rfc3339();
+    // Stock syncs as the movement (a delta), never by re-pushing the product,
+    // so two devices selling offline can't overwrite each other's stock.
     match variant_id {
         Some(vid) => {
             conn.execute("UPDATE product_variants SET stock_qty = ?2 WHERE id = ?1", params![vid, new])?;
-            conn.execute(
-                "UPDATE products SET updated_at = ?2, sync_status = 'dirty' WHERE id = ?1",
-                params![product_id, now],
-            )?;
         }
         None => {
-            conn.execute(
-                "UPDATE products SET stock_qty = ?2, updated_at = ?3, sync_status = 'dirty' WHERE id = ?1",
-                params![product_id, new, now],
-            )?;
+            conn.execute("UPDATE products SET stock_qty = ?2 WHERE id = ?1", params![product_id, new])?;
         }
     }
-    let movement = insert_movement(conn, product_id, variant_id, delta, prev, new, reason, reference_id, note)?;
-    if let Ok(updated_product) = get_product(conn, product_id) {
-        sync::enqueue_sync(conn, "product", product_id, "upsert", &serde_json::to_string(&updated_product)?)?;
-    }
-    Ok(movement)
+    insert_movement(conn, product_id, variant_id, delta, prev, new, reason, reference_id, note)
 }
 
 pub fn adjust_stock(conn: &Connection, adj: &StockAdjustment) -> AppResult<StockMovement> {

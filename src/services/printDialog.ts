@@ -2,7 +2,7 @@
 // page in a hidden iframe and opens the system print dialog. Works with any
 // installed printer (or "Save as PDF").
 import { invoke } from "@tauri-apps/api/core";
-import { currencyPrefix, displayItemName, formatDate, formatTime, PAYMENT_LABELS } from "./format";
+import { currencyPrefix, displayItemName, formatDate, formatTime, paymentLabel } from "./format";
 import type { PaperWidth, SaleRecord } from "../types";
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
@@ -17,6 +17,16 @@ export function receiptHtml(sale: SaleRecord, paper: PaperWidth, logoUrl?: strin
   const qty = sale.items.reduce((s, i) => s + i.quantity, 0);
   const showName = !(logoUrl && sale.shop.hideStoreNameWithLogo) && sale.shop.name.trim();
   const taxLabel = sale.taxLabel.trim() || "Tax";
+  const taxRows = () => {
+    if (sale.taxAmount <= 0) return "";
+    const incl = sale.taxInclusive ? " incl." : "";
+    if (sale.shop.splitGstCgstSgst && taxLabel.toUpperCase().includes("GST")) {
+      const half = Math.round((sale.taxAmount / 2) * 100) / 100;
+      const rest = Math.round((sale.taxAmount - half) * 100) / 100;
+      return row(`CGST (${sale.taxRate / 2}%)${incl}`, money(half)) + row(`SGST (${sale.taxRate / 2}%)${incl}`, money(rest));
+    }
+    return row(`${esc(taxLabel)} (${sale.taxRate}%)${incl}`, money(sale.taxAmount));
+  };
   const tokenSlip =
     sale.shop.showOrderTokenSlip && sale.items.length > 0
       ? `<div class="token">
@@ -43,10 +53,11 @@ export function receiptHtml(sale: SaleRecord, paper: PaperWidth, logoUrl?: strin
       ${showName ? `<div class="b big">${esc(sale.shop.name)}</div>` : ""}
       ${sale.shop.address.trim() ? `<div class="pre">${esc(sale.shop.address)}</div>` : ""}
       ${sale.shop.phone.trim() ? `<div>${esc(sale.shop.phone)}</div>` : ""}
-      ${sale.shop.taxId.trim() ? `<div>${taxLabel.toUpperCase().includes("GST") ? "GSTIN" : "Tax ID"}: ${esc(sale.shop.taxId)}</div>` : ""}
+      ${sale.shop.taxId.trim() ? `<div>${esc(sale.shop.taxIdLabel || (taxLabel.toUpperCase().includes("GST") ? "GSTIN" : "Tax ID"))}: ${esc(sale.shop.taxId)}</div>` : ""}
     </div><hr>
     ${row(`Bill No: ${esc(sale.billNumber)}`, esc(formatDate(sale.createdAt)), "b")}
     ${row("", esc(formatTime(sale.createdAt)))}
+    ${sale.tableOrToken?.trim() ? row(`Table/Token: ${esc(sale.tableOrToken)}`, "") : ""}
     ${sale.customerName.trim() ? row(`Cust: ${esc(sale.customerName)}`, esc(sale.customerPhone)) : ""}
     <hr>
     <div class="item b"><span class="name">Item</span><span class="qty">Qty</span>${is80 ? '<span class="num">Rate</span>' : ""}<span class="num">Amount</span></div>
@@ -55,11 +66,13 @@ export function receiptHtml(sale: SaleRecord, paper: PaperWidth, logoUrl?: strin
     <hr>
     ${row(`Items: ${sale.items.length}  Qty: ${qty}`, money(sale.subtotal))}
     ${sale.discountAmount > 0 ? row("Discount", `-${money(sale.discountAmount)}`) : ""}
-    ${sale.taxAmount > 0 ? row(`${esc(taxLabel)} (${sale.taxRate}%)${sale.taxInclusive ? " incl." : ""}`, money(sale.taxAmount)) : ""}
+    ${(sale.packagingCharge ?? 0) > 0 ? row("Packaging", money(sale.packagingCharge ?? 0)) : ""}
+    ${taxRows()}
     <hr>${row("TOTAL", money(sale.totalAmount), "b big")}
-    ${row("Paid by", esc(PAYMENT_LABELS[sale.paymentMethod] ?? sale.paymentMethod))}<hr>
+    ${sale.splitPayments?.length ? sale.splitPayments.map((sp) => row(sp.mode === "Credit / Due" ? "Due (Khata)" : esc(sp.mode), money(sp.amount))).join("") : row("Paid by", esc(paymentLabel(String(sale.paymentMethod))))}
+    ${(sale.khataDueAmount ?? 0) > 0 ? row("Paid now", money(Math.max(0, sale.totalAmount - (sale.khataDueAmount ?? 0)))) + row("Due (Khata)", money(sale.khataDueAmount ?? 0), "b") : ""}<hr>
     ${sale.shop.footerMessage.trim() ? `<div class="c b pre">${esc(sale.shop.footerMessage)}</div>` : ""}
-    <div class="c" style="font-size:9px">Developed by: https://codehabit.in</div>
+    <div class="c">Thank You!</div>
     ${tokenSlip}
   </body></html>`;
 }

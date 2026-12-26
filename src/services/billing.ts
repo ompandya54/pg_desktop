@@ -1,45 +1,60 @@
-// 1:1 mirror of src-tauri/src/billing.rs — keep the two in sync.
-// The live bill preview uses this; Rust recomputes authoritatively at checkout.
+// Bill preview helpers on top of billMath.ts (the exact port of the backend's
+// billMath.js, which billing.rs also follows), so the preview, the saved sale
+// and the cloud never disagree.
+import { computeTotals, pctToDecimal, round2 } from "./billMath";
 import type { Discount } from "../types";
 
-/** Round half away from zero to 2 dp (epsilon absorbs binary error). */
-export function round2(v: number): number {
-  const scaled = v * 100;
-  const r = Math.round(Math.abs(scaled) + 1e-7) * Math.sign(scaled) / 100;
-  return r === 0 ? 0 : r;
-}
+export { round2 };
 
 export function lineTotal(unitPrice: number, quantity: number): number {
   return round2(unitPrice * quantity);
 }
 
 export interface Totals {
+  lineTotals: number[];
   subtotal: number;
   discount: number;
+  packaging: number;
   tax: number;
   total: number;
 }
 
-export function computeTotals(lineTotals: number[], discount: Discount, taxRatePercent: number, taxInclusive: boolean): Totals {
-  const subtotal = round2(lineTotals.reduce((a, b) => a + b, 0));
-  const raw = discount.kind === "flat"
-    ? discount.value
-    : (subtotal * Math.min(Math.max(discount.value, 0), 100)) / 100;
-  const disc = round2(Math.min(Math.max(raw || 0, 0), Math.max(subtotal, 0)));
-  const taxable = round2(subtotal - disc);
-  const rate = Math.max(taxRatePercent, 0) / 100;
+export interface PreviewLine {
+  quantity: number;
+  unitPrice: number;
+  /** PERCENT; null/undefined → shop rate. */
+  taxRate?: number | null;
+}
 
-  let tax = 0;
-  let total = taxable;
-  if (rate > 0) {
-    if (taxInclusive) {
-      tax = round2(taxable - taxable / (1 + rate));
-    } else {
-      tax = round2(taxable * rate);
-      total = round2(taxable + tax);
-    }
-  }
-  return { subtotal, discount: disc, tax, total: Math.max(total, 0) };
+export interface TaxSettings {
+  /** PERCENT */
+  taxRate: number;
+  taxInclusive: boolean;
+  /** true (default): packaging is not taxed. */
+  chargesTaxExcluded?: boolean;
+}
+
+export function billTotals(lines: PreviewLine[], discount: Discount, shop: TaxSettings, packagingCharge = 0): Totals {
+  const t = computeTotals({
+    items: lines.map((l) => ({
+      quantity: l.quantity,
+      unitPrice: l.unitPrice,
+      taxRate: l.taxRate === null || l.taxRate === undefined ? null : pctToDecimal(l.taxRate),
+    })),
+    discount,
+    taxRate: pctToDecimal(shop.taxRate),
+    taxInclusive: shop.taxInclusive,
+    packagingCharge,
+    chargesTaxExcluded: shop.chargesTaxExcluded ?? true,
+  });
+  return {
+    lineTotals: t.lineTotals,
+    subtotal: t.subtotal,
+    discount: t.discountAmount,
+    packaging: t.packagingCharge,
+    tax: t.taxAmount,
+    total: t.grandTotal,
+  };
 }
 
 /** Parse POS quick-code shortcuts like "12*3" or "MC*2" into { code, qty }. */

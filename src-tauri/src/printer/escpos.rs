@@ -357,14 +357,8 @@ pub struct ReceiptOptions<'a> {
     pub open_drawer: bool,
 }
 
-fn payment_label(m: &str) -> &str {
-    match m {
-        "cash" => "Cash",
-        "card" => "Card",
-        "upi" => "UPI / Online",
-        "credit" => "Borrow / Credit",
-        other => other,
-    }
+fn payment_label(m: &str) -> String {
+    crate::billing::normalize_payment_mode(m)
 }
 
 fn parse_time(rfc3339: &str) -> (String, String) {
@@ -465,18 +459,35 @@ pub fn bill_receipt(sale: &SaleRecord, opts: &ReceiptOptions) -> Vec<u8> {
     if sale.discount_amount > 0.0 {
         p.line(&left_right("Discount", &format!("-{}", money(sale.discount_amount)), cols));
     }
+    if sale.packaging_charge > 0.0 {
+        p.line(&left_right("Packaging", &money(sale.packaging_charge), cols));
+    }
     if sale.tax_amount > 0.0 {
-        let label = format!(
-            "{} ({}%){}",
-            if sale.tax_label.trim().is_empty() { "Tax" } else { sale.tax_label.trim() },
-            format_qty(sale.tax_rate),
-            if sale.tax_inclusive { " incl." } else { "" }
-        );
-        p.line(&left_right(&label, &money(sale.tax_amount), cols));
+        let label = if sale.tax_label.trim().is_empty() { "Tax" } else { sale.tax_label.trim() };
+        let incl = if sale.tax_inclusive { " incl." } else { "" };
+        if sale.shop.split_gst_cgst_sgst && label.eq_ignore_ascii_case("gst") {
+            let (cgst, sgst) = crate::billing::split_gst(sale.tax_amount);
+            p.line(&left_right(&format!("CGST{incl}"), &money(cgst), cols));
+            p.line(&left_right(&format!("SGST{incl}"), &money(sgst), cols));
+        } else {
+            p.line(&left_right(&format!("{label} ({}%){incl}", format_qty(sale.tax_rate)), &money(sale.tax_amount), cols));
+        }
     }
     p.separator('-');
     p.bold(true).size(1, 2).line(&left_right("TOTAL", &money(sale.total_amount), cols)).size(1, 1).bold(false);
-    p.line(&left_right("Paid by", payment_label(&sale.payment_method), cols));
+    if sale.split_payments.is_empty() {
+        p.line(&left_right("Paid by", &payment_label(&sale.payment_method), cols));
+    } else {
+        for sp in &sale.split_payments {
+            p.line(&left_right(&payment_label(&sp.mode), &money(sp.amount), cols));
+        }
+    }
+    if sale.khata_due_amount > 0.0 {
+        if sale.paid_amount > 0.0 {
+            p.line(&left_right("Paid now", &money(sale.paid_amount), cols));
+        }
+        p.bold(true).line(&left_right("Due (Khata)", &money(sale.khata_due_amount), cols)).bold(false);
+    }
     p.separator('-').feed(1);
 
     // Footer
@@ -484,7 +495,7 @@ pub fn bill_receipt(sale: &SaleRecord, opts: &ReceiptOptions) -> Vec<u8> {
     if !shop.footer_message.trim().is_empty() {
         p.bold(true).wrapped(&shop.footer_message, cols).bold(false);
     }
-    p.font_b(true).line("Developed by: https://codehabit.in").font_b(false);
+    p.font_b(true).line("Thank You!").font_b(false);
     p.align(Align::Left).feed(2);
 
     // Tear-off kitchen / order token slip
@@ -504,6 +515,76 @@ pub fn bill_receipt(sale: &SaleRecord, opts: &ReceiptOptions) -> Vec<u8> {
     }
     if opts.open_drawer {
         p.open_drawer();
+    }
+    p.finish()
+}
+
+/// Kitchen order ticket (mobile `generateKotReceipt`): no prices, big quantities.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KotInput {
+    /// Table name or token; falls back to the customer name, then "Takeaway".
+    pub table_or_token: String,
+    #[serde(default)]
+    pub customer_name: String,
+    #[serde(default)]
+    pub bill_number: String,
+    /// 1 for the first ticket of a table, 2 for the next round, ...
+    #[serde(default)]
+    pub kot_number: u32,
+    pub items: Vec<KotItem>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KotItem {
+    pub name: String,
+    pub quantity: f64,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+pub fn kot_ticket(input: &KotInput, paper: Paper, auto_cut: bool) -> Vec<u8> {
+    let mut p = EscPos::new(paper);
+    let cols = p.cols();
+    let title = [input.table_or_token.trim(), input.customer_name.trim()]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or("Takeaway")
+        .to_uppercase();
+    p.align(Align::Center).bold(true).line("*** KITCHEN ORDER TICKET ***");
+    p.size(2, 2).wrapped(&title, cols / 2).size(1, 1);
+    if !input.bill_number.is_empty() {
+        p.line(&format!("Bill #: {}", input.bill_number));
+    }
+    if input.kot_number > 1 {
+        p.line(&format!("KOT #{}", input.kot_number));
+    }
+    p.bold(false).line(&chrono::Local::now().format("%d %b %Y, %H:%M").to_string());
+    p.align(Align::Left).separator('=');
+    p.bold(true).line(&left_right("ITEM", "QTY", cols)).bold(false).separator('-');
+    let qty_w = 6;
+    for item in &input.items {
+        let lines = wrap(&item.name, (cols / 2).saturating_sub(qty_w / 2).max(8));
+        p.bold(true).size(1, 2);
+        for (i, l) in lines.iter().enumerate() {
+            if i == 0 {
+                p.line(&left_right(l, &format!("x{}", format_qty(item.quantity)), cols));
+            } else {
+                p.line(l);
+            }
+        }
+        p.size(1, 1).bold(false);
+        if let Some(n) = item.notes.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            p.wrapped(&format!("  >> {n}"), cols);
+        }
+    }
+    p.separator('=');
+    let total: f64 = input.items.iter().map(|i| i.quantity).sum();
+    p.bold(true).line(&left_right("Total items", &format_qty(total), cols)).bold(false);
+    p.feed(2);
+    if auto_cut {
+        p.feed(2).cut();
     }
     p.finish()
 }
@@ -558,6 +639,7 @@ mod tests {
                     unit_price: 99.0,
                     cost_price: 0.0,
                     line_total: 198.0,
+                    ..Default::default()
                 },
                 SaleItem {
                     product_id: None,
@@ -570,6 +652,7 @@ mod tests {
                     unit_price: 1250.5,
                     cost_price: 0.0,
                     line_total: 1250.5,
+                    ..Default::default()
                 },
             ],
             subtotal: 1448.5,
@@ -587,6 +670,7 @@ mod tests {
                 show_order_token_slip: true,
                 ..Default::default()
             },
+            ..Default::default()
         }
     }
 
@@ -602,6 +686,25 @@ mod tests {
         assert_eq!(ascii_currency_prefix("₹"), "Rs. ");
         assert_eq!(ascii_currency_prefix("$"), "$");
         assert_eq!(ascii_currency_prefix("AED"), "AED ");
+    }
+
+    #[test]
+    fn kot_ticket_has_title_items_and_notes() {
+        let input = KotInput {
+            table_or_token: "T4".into(),
+            customer_name: String::new(),
+            bill_number: "28091".into(),
+            kot_number: 2,
+            items: vec![
+                KotItem { name: "Masala Dosa".into(), quantity: 2.0, notes: Some("less spicy".into()) },
+                KotItem { name: "Filter Coffee".into(), quantity: 1.0, notes: None },
+            ],
+        };
+        let text = String::from_utf8_lossy(&kot_ticket(&input, Paper::Mm58, false)).to_string();
+        for needle in ["KITCHEN ORDER TICKET", "T4", "Bill #: 28091", "KOT #2", "Masala Dosa", "x2", ">> less spicy", "Total items"] {
+            assert!(text.contains(needle), "missing {needle}");
+        }
+        assert!(!text.contains("Rs"), "no prices on a KOT");
     }
 
     #[test]

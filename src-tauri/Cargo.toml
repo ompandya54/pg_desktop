@@ -1,11 +1,11 @@
 [package]
-name = "receipt-print-desktop"
+name = "printigo-desktop"
 version = "0.1.0"
-description = "Receipt Print desktop POS"
+description = "Printigo desktop POS"
 edition = "2021"
 
 [lib]
-name = "receipt_print_lib"
+name = "printigo_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]

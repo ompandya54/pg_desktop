@@ -3,7 +3,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use super::{new_id, now_rfc3339, sync};
+use super::{new_id, now_rfc3339};
 use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,7 +106,6 @@ pub fn upsert_category(
         .into_iter()
         .find(|c| c.id == cid)
         .ok_or_else(|| AppError::not_found("Category not found"))?;
-    sync::enqueue_sync(conn, "category", &cid, "upsert", &serde_json::to_string(&rec)?)?;
     Ok(rec)
 }
 
@@ -116,7 +115,6 @@ pub fn delete_category(conn: &Connection, id: &str) -> AppResult<()> {
         "UPDATE categories SET is_deleted = 1, updated_at = ?1, sync_status = 'deleted' WHERE id = ?2",
         params![now, id],
     )?;
-    sync::enqueue_sync(conn, "category", id, "delete", "")?;
     Ok(())
 }
 
@@ -125,9 +123,6 @@ fn enqueue_parent_category(conn: &Connection, category_id: &str, now: &str) -> A
         "UPDATE categories SET updated_at = ?1, sync_status = 'dirty' WHERE id = ?2",
         params![now, category_id],
     )?;
-    if let Some(rec) = list_category_records(conn)?.into_iter().find(|c| c.id == category_id) {
-        sync::enqueue_sync(conn, "category", category_id, "upsert", &serde_json::to_string(&rec)?)?;
-    }
     Ok(())
 }
 

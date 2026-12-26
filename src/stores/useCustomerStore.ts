@@ -16,8 +16,8 @@ export const useCustomerStore = create<CustomerState>((set, get) => ({
   load: async () => {
     set({ loading: true });
     try {
-      const sales = await api.listSales({ limit: 5000 });
-      set({ customers: groupCustomersFromSales(sales) });
+      const [sales, khata] = await Promise.all([api.listSales({ limit: 5000 }), api.listKhataSummaries()]);
+      set({ customers: groupCustomersFromSales(sales, khata) });
     } finally {
       set({ loading: false });
     }

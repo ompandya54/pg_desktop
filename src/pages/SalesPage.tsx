@@ -3,9 +3,10 @@ import { useEffect, useMemo, useState } from "react";
 import { BarChart3, FileText, Receipt, Search, TrendingUp, Wallet } from "lucide-react";
 import { SaleDetailModal } from "../components/SaleDetailModal";
 import { Badge, Button, cx, EmptyState, Input, Select } from "../components/ui";
-import { formatDate, formatMoney, formatTime, PAYMENT_LABELS } from "../services/format";
+import { saleDue } from "../services/customers";
+import { formatDate, formatMoney, formatTime, paymentLabel } from "../services/format";
 import { saveSalesStatementPdf } from "../services/printDialog";
-import { PERIOD_LABELS, summarize, useSalesStore, type Period } from "../stores/useSalesStore";
+import { paymentBreakdown, PERIOD_LABELS, summarize, useSalesStore, type Period } from "../stores/useSalesStore";
 import { useShopStore } from "../stores/useShopStore";
 import { notify } from "../stores/useToastStore";
 import type { SaleRecord } from "../types";
@@ -39,8 +40,7 @@ export function SalesPage() {
   const creditDueTotal = useMemo(
     () =>
       s.records
-        .filter((r) => r.paymentMethod === "credit")
-        .reduce((sum, r) => sum + Math.max(0, r.totalAmount - (r.paidAmount ?? 0)), 0),
+        .reduce((sum, r) => sum + saleDue(r), 0),
     [s.records],
   );
 
@@ -88,20 +88,16 @@ export function SalesPage() {
   const maxTopQty = Math.max(1, ...(summary.topItems.map((t) => t.qty)));
   const profitMargin = summary.revenue > 0 ? Math.round((summary.profit / summary.revenue) * 100) : 0;
 
+  const breakdown = useMemo(() => paymentBreakdown(s.records), [s.records]);
   const paymentSlices = useMemo(() => {
     const defs = [
-      { key: "cash", label: PAYMENT_LABELS.cash, color: "#10b981" },
-      { key: "upi", label: PAYMENT_LABELS.upi, color: "var(--accent)" },
-      { key: "card", label: PAYMENT_LABELS.card, color: "#8b5cf6" },
-      { key: "credit", label: PAYMENT_LABELS.credit, color: "#f59e0b" },
+      { key: "Cash", label: paymentLabel("Cash"), color: "#10b981" },
+      { key: "UPI / QR", label: paymentLabel("UPI / QR"), color: "var(--accent)" },
+      { key: "Card", label: paymentLabel("Card"), color: "#8b5cf6" },
+      { key: "Credit / Due", label: paymentLabel("Credit / Due"), color: "#f59e0b" },
     ] as const;
-    return defs.map((d) => {
-      const value = s.records
-        .filter((r) => r.paymentMethod === d.key)
-        .reduce((a, r) => a + r.totalAmount, 0);
-      return { ...d, value };
-    });
-  }, [s.records]);
+    return defs.map((d) => ({ ...d, value: breakdown[d.key] }));
+  }, [breakdown]);
 
   return (
     <div className="flex h-full flex-col">
@@ -153,10 +149,11 @@ export function SalesPage() {
           <div className="w-36 shrink-0">
             <Select value={s.payment} onChange={(e) => s.set({ payment: e.target.value })}>
               <option value="">All payments</option>
-              <option value="cash">Cash</option>
-              <option value="card">Card</option>
-              <option value="upi">UPI / Online</option>
-              <option value="credit">Due</option>
+              <option value="Cash">Cash</option>
+              <option value="Card">Card</option>
+              <option value="UPI / QR">UPI / QR</option>
+              <option value="Split">Split</option>
+              <option value="Credit / Due">Due</option>
             </Select>
           </div>
           <Button
@@ -181,7 +178,7 @@ export function SalesPage() {
                   billNumber: r.billNumber,
                   date: formatDate(r.createdAt, shop.locale),
                   customer: r.customerName || r.customerPhone || "Walk-in",
-                  paymentLabel: PAYMENT_LABELS[r.paymentMethod] ?? r.paymentMethod,
+                  paymentLabel: paymentLabel(String(r.paymentMethod)),
                   amount: formatMoney(r.totalAmount, shop.currencySymbol, shop.locale),
                 })),
               })
@@ -323,7 +320,7 @@ export function SalesPage() {
                       </td>
                     </tr>
                     {list.map((r) => {
-                      const due = r.paymentMethod === "credit" ? Math.max(0, r.totalAmount - (r.paidAmount ?? 0)) : 0;
+                      const due = saleDue(r);
                       return (
                         <tr
                           key={r.id}
@@ -339,8 +336,8 @@ export function SalesPage() {
                             {r.items.reduce((a, i) => a + i.quantity, 0)}
                           </td>
                           <td className="px-4 py-2.5">
-                            <Badge tone={r.paymentMethod === "credit" ? "amber" : "neutral"}>
-                              {PAYMENT_LABELS[r.paymentMethod] ?? r.paymentMethod}
+                            <Badge tone={due > 0 ? "amber" : "neutral"}>
+                              {paymentLabel(String(r.paymentMethod))}
                               {due > 0 && ` · Due ${money(due)}`}
                             </Badge>
                           </td>
@@ -393,21 +390,19 @@ export function SalesPage() {
               <h3 className="font-semibold text-ink">Payment &amp; Tax Breakdown</h3>
               {(
                 [
-                  { key: "cash", color: "bg-emerald-500" },
-                  { key: "upi", color: "bg-accent" },
-                  { key: "card", color: "bg-violet-500" },
-                  { key: "credit", color: "bg-amber-500" },
+                  { key: "Cash", color: "bg-emerald-500" },
+                  { key: "UPI / QR", color: "bg-accent" },
+                  { key: "Card", color: "bg-violet-500" },
+                  { key: "Credit / Due", color: "bg-amber-500" },
                 ] as const
               ).map(({ key, color }) => {
-                const total = s.records
-                  .filter((r) => r.paymentMethod === key)
-                  .reduce((a, r) => a + r.totalAmount, 0);
+                const total = breakdown[key];
                 const pct = summary.revenue > 0 ? Math.round((total / summary.revenue) * 100) : 0;
                 return (
                   <div key={key} className="space-y-1 text-xs">
                     <div className="flex items-center justify-between">
-                      <span className={key === "credit" && total > 0 ? "font-medium text-amber-600 dark:text-amber-400" : "text-ink-2"}>
-                        {PAYMENT_LABELS[key]} <span className="num text-ink-3">({pct}%)</span>
+                      <span className={key === "Credit / Due" && total > 0 ? "font-medium text-amber-600 dark:text-amber-400" : "text-ink-2"}>
+                        {paymentLabel(key)} <span className="num text-ink-3">({pct}%)</span>
                       </span>
                       <span className="num font-semibold text-ink">{money(total)}</span>
                     </div>

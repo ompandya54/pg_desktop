@@ -1,176 +1,113 @@
+// Background sync state. Runs a push→pull cycle on start, every few minutes,
+// when the network comes back and after local changes (debounced).
 import { create } from "zustand";
 import { api } from "../services/api";
-import { runFullBackup, runFullRestore, runIncrementalSync } from "../services/sync";
+import { ApiError, apiErrorMessage } from "../services/printigoApi";
+import { runSync, SYNC_LAST_AT_KEY, SYNC_OWNER_KEY, type SyncReport } from "../services/syncEngine";
 import { useAuthStore } from "./useAuthStore";
 import { useCustomerStore } from "./useCustomerStore";
+import { useFloorStore } from "./useFloorStore";
+import { useNetStore } from "./useNetStore";
 import { useProductStore } from "./useProductStore";
 import { useSalesStore } from "./useSalesStore";
 import { useShopStore } from "./useShopStore";
-import { useSubscriptionStore } from "./useSubscriptionStore";
+import { useSystemStore } from "./useSystemStore";
+import { notify } from "./useToastStore";
 
 export type SyncStatus = "idle" | "syncing" | "offline" | "error";
-export type BackupFrequency = "daily" | "weekly" | "manual";
 
 interface SyncState {
   status: SyncStatus;
   pendingCount: number;
   lastSyncAt: string | null;
   lastError: string | null;
-  backupFrequency: BackupFrequency;
-  backupTime: string;
+  lastReport: SyncReport | null;
   refreshPending: () => Promise<void>;
-  updateBackupSchedule: (opts: { frequency?: BackupFrequency; time?: string }) => Promise<void>;
-  syncNow: () => Promise<{ pushed: number; pulled: number } | null>;
-  backupNow: () => Promise<{ pushed: number; pulled: number } | null>;
-  restoreNow: () => Promise<{ applied: number; productsCount: number; salesCount: number } | null>;
-  checkScheduledBackup: () => Promise<void>;
+  syncNow: (opts?: { manual?: boolean }) => Promise<SyncReport | null>;
+  /** Debounced sync after a local change. */
+  scheduleSync: () => void;
+  /** Push everything again (after a restore or if the cloud lost data). */
+  reuploadAll: () => Promise<SyncReport | null>;
+  /** Replace this computer's data with the cloud copy (after a cloud restore, or to repair). */
+  rebuildFromCloud: () => Promise<SyncReport | null>;
 }
+
+let debounce: ReturnType<typeof setTimeout> | null = null;
 
 export const useSyncStore = create<SyncState>((set, get) => ({
   status: "idle",
   pendingCount: 0,
   lastSyncAt: null,
   lastError: null,
-  backupFrequency: "daily",
-  backupTime: "22:00",
+  lastReport: null,
 
   refreshPending: async () => {
     try {
-      const [pendingCount, settings] = await Promise.all([
-        api.countPendingSync(),
-        api.getSettingsBatch(["last_sync_at", "backup_frequency", "backup_time"]),
-      ]);
-      const freq = settings.backup_frequency;
-      set({
-        pendingCount,
-        lastSyncAt: settings.last_sync_at || null,
-        backupFrequency: freq === "weekly" || freq === "manual" ? freq : "daily",
-        backupTime: settings.backup_time || "22:00",
-      });
+      const [pendingCount, lastSyncAt] = await Promise.all([api.countPendingSync(), api.getSetting(SYNC_LAST_AT_KEY)]);
+      set({ pendingCount, lastSyncAt: lastSyncAt || null });
     } catch {
-      // ignore
+      // Not fatal.
     }
   },
 
-  updateBackupSchedule: async ({ frequency, time }) => {
-    const patch: Record<string, string> = {};
-    if (frequency !== undefined) patch.backup_frequency = frequency;
-    if (time !== undefined) patch.backup_time = time;
-    if (Object.keys(patch).length > 0) {
-      await api.setSettingsBatch(patch);
-    }
-    set((s) => ({
-      backupFrequency: frequency ?? s.backupFrequency,
-      backupTime: time ?? s.backupTime,
-    }));
-  },
-
-  syncNow: async () => {
+  syncNow: async ({ manual = false } = {}) => {
     const auth = useAuthStore.getState();
-    const sub = useSubscriptionStore.getState();
-    if (auth.status !== "signed_in" || !auth.user?.uid || !sub.isDesktopPro) {
-      return null;
-    }
-    if (get().status === "syncing") return null;
-    if (typeof navigator !== "undefined" && !navigator.onLine) {
+    const sys = useSystemStore.getState();
+    if (auth.status !== "signed_in" || auth.isPendingDeletion) return null;
+    if (sys.gate) return null;
+    if (Date.now() < sys.cooldownUntil && !manual) return null;
+    if (!useNetStore.getState().online) {
       set({ status: "offline" });
       return null;
     }
-
+    if (get().status === "syncing") return null;
     set({ status: "syncing", lastError: null });
     try {
-      const res = await runIncrementalSync(auth.user.uid);
-      if (res.pulled > 0) {
+      const report = await runSync();
+      if (report.pulled > 0) {
         await Promise.all([
           useProductStore.getState().load(),
-          useCustomerStore.getState().load(),
           useSalesStore.getState().load(),
           useShopStore.getState().load(),
+          useCustomerStore.getState().load(),
+          useFloorStore.getState().load(),
         ]).catch(() => {});
       }
-      const pendingCount = await api.countPendingSync();
-      set({
-        status: "idle",
-        pendingCount,
-        lastSyncAt: res.syncedAt,
-        lastError: null,
-      });
-      return { pushed: res.pushed, pulled: res.pulled };
+      for (const r of report.renamed) {
+        notify.info("Bill number changed", `Bill ${r.from} was also used on another device, so it is now ${r.to}.`);
+      }
+      await get().refreshPending();
+      set({ status: "idle", lastReport: report });
+      if (manual) notify.success(report.pushed + report.pulled > 0 ? "Synced with the cloud" : "Everything is up to date");
+      return report;
     } catch (e) {
-      set({
-        status: "error",
-        lastError: (e as { message?: string })?.message || "Sync failed",
-      });
-      throw e;
-    }
-  },
-  backupNow: async () => {
-    const auth = useAuthStore.getState();
-    const sub = useSubscriptionStore.getState();
-    if (auth.status !== "signed_in" || !auth.user?.uid || !sub.isDesktopPro) {
+      const offline = e instanceof ApiError && (e.isNetwork || e.isTimeout);
+      set({ status: offline ? "offline" : "error", lastError: apiErrorMessage(e, "Sync failed") });
+      if (manual) notify.error(e, "Sync failed");
       return null;
-    }
-    if (get().status === "syncing") return null;
-    if (typeof navigator !== "undefined" && !navigator.onLine) {
-      set({ status: "offline" });
-      return null;
-    }
-    set({ status: "syncing", lastError: null });
-    try {
-      const res = await runFullBackup(auth.user.uid);
-      const pendingCount = await api.countPendingSync();
-      set({ status: "idle", pendingCount, lastSyncAt: res.syncedAt, lastError: null });
-      return { pushed: res.pushed, pulled: res.pulled };
-    } catch (e) {
-      set({ status: "error", lastError: (e as { message?: string })?.message || "Backup failed" });
-      throw e;
     }
   },
 
-  restoreNow: async () => {
-    const auth = useAuthStore.getState();
-    const sub = useSubscriptionStore.getState();
-    if (auth.status !== "signed_in" || !auth.user?.uid || !sub.isDesktopPro) {
-      return null;
-    }
-    if (get().status === "syncing") return null;
-    if (typeof navigator !== "undefined" && !navigator.onLine) {
-      set({ status: "offline" });
-      return null;
-    }
-    set({ status: "syncing", lastError: null });
-    try {
-      const res = await runFullRestore(auth.user.uid);
-      await Promise.all([
-        useProductStore.getState().load(),
-        useCustomerStore.getState().load(),
-        useSalesStore.getState().load(),
-        useShopStore.getState().load(),
-      ]).catch(() => {});
-      const pendingCount = await api.countPendingSync();
-      set({ status: "idle", pendingCount, lastSyncAt: res.syncedAt, lastError: null });
-      return { applied: res.applied, productsCount: res.productsCount, salesCount: res.salesCount };
-    } catch (e) {
-      set({ status: "error", lastError: (e as { message?: string })?.message || "Restore failed" });
-      throw e;
-    }
+  scheduleSync: () => {
+    if (debounce) clearTimeout(debounce);
+    debounce = setTimeout(() => {
+      debounce = null;
+      void get().syncNow();
+    }, 8_000);
+    void get().refreshPending();
   },
 
-  checkScheduledBackup: async () => {
-    const { backupFrequency, backupTime, lastSyncAt } = get();
-    if (backupFrequency === "manual") return;
-    const now = new Date();
-    const [hh, mm] = backupTime.split(":").map(Number);
-    if (!Number.isFinite(hh) || !Number.isFinite(mm)) return;
-    const scheduledToday = new Date(now);
-    scheduledToday.setHours(hh, mm, 0, 0);
-    if (now < scheduledToday) return;
+  reuploadAll: async () => {
+    await api.markAllDirty();
+    return get().syncNow({ manual: true });
+  },
 
-    if (lastSyncAt) {
-      const last = new Date(lastSyncAt);
-      if (backupFrequency === "daily" && last >= scheduledToday) return;
-      if (backupFrequency === "weekly" && now.getTime() - last.getTime() < 7 * 86_400_000) return;
-    }
-    await get().syncNow().catch(() => {});
+  rebuildFromCloud: async () => {
+    const uid = useAuthStore.getState().user?.uid;
+    if (!uid) return null;
+    await api.wipeBusinessData();
+    await api.setSetting(SYNC_OWNER_KEY, uid);
+    await Promise.all([useProductStore.getState().load(), useShopStore.getState().load()]).catch(() => {});
+    return get().syncNow({ manual: true });
   },
 }));

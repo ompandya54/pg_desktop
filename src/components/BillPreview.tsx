@@ -1,6 +1,6 @@
 // Mirrors widgets/bill_preview.dart: an on-screen thermal receipt.
 // Monospace and sized in characters (32 / 48 cols) so it reads like the slip.
-import { currencyPrefix, displayItemName, formatDate, formatTime, PAYMENT_LABELS } from "../services/format";
+import { currencyPrefix, displayItemName, formatDate, formatTime, paymentLabel } from "../services/format";
 import type { PaperWidth, SaleItem } from "../types";
 import { cx } from "./ui";
 
@@ -14,6 +14,8 @@ export interface ReceiptData {
     currencySymbol: string;
     hideStoreNameWithLogo: boolean;
     showOrderTokenSlip: boolean;
+    taxIdLabel?: string;
+    splitGstCgstSgst?: boolean;
   };
   logoUrl?: string | null;
   billNumber: string | null;
@@ -23,6 +25,11 @@ export interface ReceiptData {
   items: Pick<SaleItem, "name" | "variantName" | "quantity" | "unitPrice" | "lineTotal">[];
   subtotal: number;
   discount: number;
+  packaging?: number;
+  splitPayments?: { mode: string; amount: number }[];
+  /** Amount left on khata. */
+  dueAmount?: number;
+  tableOrToken?: string;
   taxLabel: string;
   taxRate: number;
   taxInclusive: boolean;
@@ -66,13 +73,14 @@ export function BillPreview({ data, className }: { data: ReceiptData; className?
         {data.shop.phone.trim() && <div>{data.shop.phone}</div>}
         {data.shop.taxId.trim() && (
           <div>
-            {data.taxLabel.toUpperCase().includes("GST") ? "GSTIN" : "Tax ID"}: {data.shop.taxId}
+            {data.shop.taxIdLabel || (data.taxLabel.toUpperCase().includes("GST") ? "GSTIN" : "Tax ID")}: {data.shop.taxId}
           </div>
         )}
       </div>
       <Rule />
       <Row left={`Bill No: ${data.billNumber ?? "(on save)"}`} right={formatDate(data.dateIso)} bold />
       <Row left="" right={formatTime(data.dateIso)} />
+      {data.tableOrToken?.trim() && <Row left={`Table/Token: ${data.tableOrToken}`} />}
       {data.customerName.trim() && <Row left={`Cust: ${data.customerName}`} right={data.customerPhone} />}
       <Rule />
       <div className="flex font-bold">
@@ -94,16 +102,33 @@ export function BillPreview({ data, className }: { data: ReceiptData; className?
       <Rule />
       <Row left={`Items: ${data.items.length}  Qty: ${totalQty}`} right={money(data.subtotal)} />
       {data.discount > 0 && <Row left="Discount" right={`-${money(data.discount)}`} />}
-      {data.tax > 0 && (
-        <Row left={`${data.taxLabel || "Tax"} (${data.taxRate}%)${data.taxInclusive ? " incl." : ""}`} right={money(data.tax)} />
-      )}
+      {(data.packaging ?? 0) > 0 && <Row left="Packaging" right={money(data.packaging ?? 0)} />}
+      {data.tax > 0 &&
+        (data.shop.splitGstCgstSgst && data.taxLabel.toUpperCase().includes("GST") ? (
+          <>
+            <Row left={`CGST (${data.taxRate / 2}%)${data.taxInclusive ? " incl." : ""}`} right={money(Math.round((data.tax / 2) * 100) / 100)} />
+            <Row left={`SGST (${data.taxRate / 2}%)${data.taxInclusive ? " incl." : ""}`} right={money(Math.round((data.tax - Math.round((data.tax / 2) * 100) / 100) * 100) / 100)} />
+          </>
+        ) : (
+          <Row left={`${data.taxLabel || "Tax"} (${data.taxRate}%)${data.taxInclusive ? " incl." : ""}`} right={money(data.tax)} />
+        ))}
       <Rule />
       <Row left="TOTAL" right={money(data.total)} bold className="text-[15px]" />
-      <Row left="Paid by" right={PAYMENT_LABELS[data.paymentMethod] ?? data.paymentMethod} />
+      {data.splitPayments && data.splitPayments.length > 0 ? (
+        data.splitPayments.map((sp) => <Row key={sp.mode} left={sp.mode === "Credit / Due" ? "Due (Khata)" : sp.mode} right={money(sp.amount)} />)
+      ) : (
+        <Row left="Paid by" right={paymentLabel(data.paymentMethod)} />
+      )}
+      {(data.dueAmount ?? 0) > 0 && (
+        <>
+          <Row left="Paid now" right={money(Math.max(0, data.total - (data.dueAmount ?? 0)))} />
+          <Row left="Due (Khata)" right={money(data.dueAmount ?? 0)} bold />
+        </>
+      )}
       <Rule />
       <div className="mt-2 text-center">
         {data.shop.footerMessage.trim() && <div className="font-bold whitespace-pre-line">{data.shop.footerMessage}</div>}
-        <div className="text-[10px] text-slate-500">Developed by: https://codehabit.in</div>
+        <div className="text-[11px]">Thank You!</div>
       </div>
       {data.shop.showOrderTokenSlip && data.items.length > 0 && (
         <div className="mt-4 border-t-2 border-dotted border-slate-400 pt-2 text-[11px] font-bold">

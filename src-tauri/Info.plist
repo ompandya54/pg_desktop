@@ -3,19 +3,19 @@
 <plist version="1.0">
 <dict>
   <key>NSBluetoothAlwaysUsageDescription</key>
-  <string>ReceiptPrint - POS connects to Bluetooth thermal receipt printers.</string>
+  <string>Printigo - POS connects to Bluetooth thermal receipt printers.</string>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>ReceiptPrint - POS connects to network (LAN/Wi-Fi) thermal receipt printers on port 9100.</string>
+  <string>Printigo - POS connects to network (LAN/Wi-Fi) thermal receipt printers on port 9100.</string>
   <key>ITSAppUsesNonExemptEncryption</key>
   <false/>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
       <key>CFBundleURLName</key>
-      <string>com.codehabit.receiptprinter</string>
+      <string>com.printigo.desktop</string>
       <key>CFBundleURLSchemes</key>
       <array>
-        <string>receiptprint</string>
+        <string>printigo</string>
       </array>
     </dict>
   </array>

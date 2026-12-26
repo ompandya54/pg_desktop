@@ -11,7 +11,6 @@ import { formatMoneyCompact, formatQty } from "../services/format";
 import { useNavStore } from "../stores/useNavStore";
 import { stockLevel, stockOf, useProductStore } from "../stores/useProductStore";
 import { useShopStore } from "../stores/useShopStore";
-import { FREE_PRODUCT_LIMIT, useSubscriptionStore } from "../stores/useSubscriptionStore";
 import { notify } from "../stores/useToastStore";
 import type { Product } from "../types";
 
@@ -20,9 +19,6 @@ type SortKey = "name" | "sku" | "price" | "stock" | "updatedAt";
 
 export function InventoryPage() {
   const { products, upsert, remove, setActive, load } = useProductStore();
-  const isDesktopPro = useSubscriptionStore((s) => s.isDesktopPro);
-  const canAddProduct = useSubscriptionStore((s) => s.canAddProduct);
-  const go = useNavStore((s) => s.go);
   const currency = useShopStore((s) => s.profile?.currencySymbol ?? "");
   const consumeBarcode = useNavStore((s) => s.consumeNewProductBarcode);
   const pendingBarcode = useNavStore((s) => s.newProductBarcode);
@@ -161,13 +157,6 @@ export function InventoryPage() {
           <Button
             variant="primary"
             onClick={() => {
-              if (!canAddProduct(products.length)) {
-                notify.error(
-                  `Free plan limit reached (${products.length}/${FREE_PRODUCT_LIMIT} items). Upgrade to Desktop Pro in Settings → Account & Plan.`,
-                );
-                go("settings", "account");
-                return;
-              }
               setEditing(null);
               setFormBarcode(null);
               setFormOpen(true);
@@ -202,20 +191,6 @@ export function InventoryPage() {
           </div>
         </div>
       </div>
-      {!isDesktopPro && (
-        <div className="flex items-center justify-between border-b border-line bg-accent-soft/60 px-5 py-1.5 text-xs">
-          <span className="text-ink-2">
-            Free Plan: <b className="num text-ink">{products.length} / {FREE_PRODUCT_LIMIT}</b> products used
-          </span>
-          <button
-            type="button"
-            onClick={() => go("settings", "account")}
-            className="font-medium text-accent hover:underline"
-          >
-            Upgrade to Desktop Pro for unlimited items &amp; cloud sync →
-          </button>
-        </div>
-      )}
 
       {selected.size > 0 && (
         <div className="flex items-center gap-2 border-b border-line bg-accent-soft px-5 py-2 text-sm">

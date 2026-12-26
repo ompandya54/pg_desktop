@@ -7,11 +7,13 @@ import { SaleDetailModal } from "../components/SaleDetailModal";
 import { Badge, Button, cx, EmptyState, Input, Select } from "../components/ui";
 import { api } from "../services/api";
 import { confirmAction } from "../services/confirm";
-import { matchesCustomerQuery } from "../services/customers";
-import { displayItemName, formatDate, formatMoney, formatTime, PAYMENT_LABELS } from "../services/format";
+import { normalizePaymentMode } from "../services/billMath";
+import { matchesCustomerQuery, saleDue } from "../services/customers";
+import { displayItemName, formatDate, formatMoney, formatTime, paymentLabel } from "../services/format";
 import { saveDuesReportPdf, saveSalePdf } from "../services/printDialog";
 import { printSale } from "../services/printing";
 import { useBillStore } from "../stores/useBillStore";
+import { useSyncStore } from "../stores/useSyncStore";
 import { useCustomerStore } from "../stores/useCustomerStore";
 import { useNavStore } from "../stores/useNavStore";
 import { usePrinterStore } from "../stores/usePrinterStore";
@@ -103,7 +105,7 @@ export function CustomersPage() {
     try {
       const updated = await updateSalePayment(sale.id, next);
       if (modalSale?.id === sale.id) setModalSale(updated);
-      notify.success(`Bill ${sale.billNumber} marked as ${PAYMENT_LABELS[next] ?? next}`);
+      notify.success(`Bill ${sale.billNumber} marked as ${paymentLabel(next)}`);
     } catch (e) {
       notify.error(e, "Could not update payment");
     } finally {
@@ -420,12 +422,11 @@ export function CustomersPage() {
                         amt,
                       );
                       await load();
+                      useSyncStore.getState().scheduleSync();
                       setReceivingOpen(false);
                       notify.success(
                         `Received ${money(res.amountApplied)}`,
-                        res.settledBills > 0
-                          ? `Settled ${res.settledBills} bill(s) FIFO`
-                          : "Applied to oldest credit bill",
+                        res.dueAfter > 0 ? `Remaining due: ${money(res.dueAfter)}` : "Khata fully settled",
                       );
                     } catch (err) {
                       notify.error(err, "Could not record payment");
@@ -459,7 +460,7 @@ export function CustomersPage() {
                   <div className="space-y-2">
                     {selectedCustomer.bills.map((b) => {
                       const isCurrent = activeBill?.id === b.id;
-                      const isCredit = b.paymentMethod === "credit";
+                      const isCredit = saleDue(b) > 0 && normalizePaymentMode(String(b.paymentMethod)) === "Credit / Due";
                       const itemCount = b.items.reduce((sum, i) => sum + i.quantity, 0);
                       const itemsPreview = b.items
                         .map((i) => `${displayItemName(i.name, i.variantName)} ×${i.quantity}`)
@@ -482,7 +483,7 @@ export function CustomersPage() {
                             <div className="flex items-center gap-2">
                               <span className="num text-sm font-semibold">Bill #{b.billNumber}</span>
                               <Badge tone={isCredit ? "amber" : "neutral"}>
-                                {PAYMENT_LABELS[b.paymentMethod] ?? b.paymentMethod}
+                                {paymentLabel(String(b.paymentMethod))}
                               </Badge>
                             </div>
                             <span className="num text-sm font-semibold">{money(b.totalAmount)}</span>
@@ -511,14 +512,14 @@ export function CustomersPage() {
                               <Select
                                 aria-label={`Settle bill ${b.billNumber}`}
                                 disabled={updatingBillId === b.id}
-                                value={b.paymentMethod}
+                                value="Credit / Due"
                                 onChange={(e) => void changeBillPayment(b, e.target.value as PaymentMethod)}
                                 className="h-7 w-40 text-xs"
                               >
-                                <option value="credit">Due</option>
-                                <option value="cash">Mark paid · Cash</option>
-                                <option value="card">Mark paid · Card</option>
-                                <option value="upi">Mark paid · UPI / Online</option>
+                                <option value="Credit / Due">Due</option>
+                                <option value="Cash">Mark paid · Cash</option>
+                                <option value="Card">Mark paid · Card</option>
+                                <option value="UPI / QR">Mark paid · UPI / QR</option>
                               </Select>
                             )}
                             <Button

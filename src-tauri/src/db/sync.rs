@@ -1,251 +1,34 @@
-//! Offline sync queue & batch app_settings helpers.
+//! Offline-first sync with the Printigo backend (`GET /sync/pull`, `POST /sync/push`).
+//!
+//! Every syncable row carries `sync_status`: `dirty` = changed here and not yet
+//! pushed, `synced` = matches the cloud. Deletes wait in `sync_tombstones`.
+//! The TypeScript sync engine (src/services/syncEngine.ts) maps these local
+//! shapes to the server's and drives the loop:
+//!
+//! 1. `collect_outbox` → push → `mark_pushed` (only rows unchanged since collect)
+//! 2. pull pages → `apply_inbox` (rows still `dirty` here are skipped: they win
+//!    and go up on the next push)
+//!
+//! Stock never travels as an absolute number for synced products: each local
+//! change is a `stock_movements` row pushed as a delta. When pulled stock is
+//! applied, this device's still-unpushed deltas are added back on top.
 
 use std::collections::HashMap;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::{new_id, now_rfc3339};
 use crate::error::AppResult;
+use crate::models::{DiningTable, HeldOrder, KhataEntry, Product, SaleRecord, ShopProfile, StockMovement};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncQueueItem {
-    pub id: String,
-    pub entity_type: String,
-    pub entity_id: String,
-    pub action: String,
-    pub payload_json: String,
-    pub retry_count: i64,
-    pub created_at: String,
-}
-
-/// Insert or replace a dirty record in `sync_queue` (coalesces repeated edits
-/// to the same `(entity_type, entity_id)` so Firebase writes stay minimal).
-pub fn enqueue_sync(
-    conn: &Connection,
-    entity_type: &str,
-    entity_id: &str,
-    action: &str,
-    payload_json: &str,
-) -> AppResult<()> {
-    let id = new_id();
-    let now = now_rfc3339();
-    conn.execute(
-        "INSERT INTO sync_queue (id, entity_type, entity_id, action, payload_json, retry_count, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
-         ON CONFLICT(entity_type, entity_id) DO UPDATE SET
-           action = excluded.action,
-           payload_json = excluded.payload_json,
-           created_at = excluded.created_at",
-        params![id, entity_type, entity_id, action, payload_json, now],
-    )?;
-    Ok(())
-}
-
-/// Backfill any rows marked `sync_status = 'dirty'` (for example, pre-v2 data
-/// or seeded demo data) that are not yet present in `sync_queue`.
-pub fn enqueue_missing_dirty(conn: &Connection) -> AppResult<()> {
-    // Products
-    {
-        let mut stmt = conn.prepare(
-            "SELECT p.id FROM products p
-             WHERE p.sync_status = 'dirty' AND p.is_deleted = 0
-               AND NOT EXISTS (SELECT 1 FROM sync_queue q WHERE q.entity_type = 'product' AND q.entity_id = p.id)",
-        )?;
-        let ids: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        for id in ids {
-            if let Ok(p) = super::products::get_product(conn, &id) {
-                enqueue_sync(conn, "product", &id, "upsert", &serde_json::to_string(&p)?)?;
-            }
-        }
-    }
-    // Customers
-    {
-        let mut stmt = conn.prepare(
-            "SELECT c.id FROM customers c
-             WHERE c.sync_status = 'dirty' AND c.is_deleted = 0
-               AND NOT EXISTS (SELECT 1 FROM sync_queue q WHERE q.entity_type = 'customer' AND q.entity_id = c.id)",
-        )?;
-        let ids: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        for id in ids {
-            if let Ok(c) = super::customers::get_customer(conn, &id) {
-                enqueue_sync(conn, "customer", &id, "upsert", &serde_json::to_string(&c)?)?;
-            }
-        }
-    }
-    // Sales
-    {
-        let mut stmt = conn.prepare(
-            "SELECT s.id FROM sales_records s
-             WHERE s.sync_status = 'dirty'
-               AND NOT EXISTS (SELECT 1 FROM sync_queue q WHERE q.entity_type = 'sale' AND q.entity_id = s.id)",
-        )?;
-        let ids: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        for id in ids {
-            if let Ok(s) = super::sales::get_sale(conn, &id) {
-                enqueue_sync(conn, "sale", &id, "upsert", &serde_json::to_string(&s)?)?;
-            }
-        }
-    }
-    // Categories
-    {
-        let cats = super::categories::list_category_records(conn)?;
-        for c in cats {
-            let dirty: bool = conn
-                .query_row(
-                    "SELECT sync_status = 'dirty' AND NOT EXISTS (
-                        SELECT 1 FROM sync_queue q WHERE q.entity_type = 'category' AND q.entity_id = ?1
-                     ) FROM categories WHERE id = ?1",
-                    [&c.id],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if dirty {
-                enqueue_sync(conn, "category", &c.id, "upsert", &serde_json::to_string(&c)?)?;
-            }
-        }
-    }
-    // Stock Movements
-    {
-        let mut stmt = conn.prepare(
-            "SELECT m.id, m.product_id, m.variant_id, m.change_qty, m.previous_stock, m.new_stock,
-                    m.reason, m.reference_id, m.note, m.created_at
-             FROM stock_movements m
-             WHERE m.sync_status = 'dirty'
-               AND NOT EXISTS (SELECT 1 FROM sync_queue q WHERE q.entity_type = 'stock_movement' AND q.entity_id = m.id)",
-        )?;
-        let rows: Vec<crate::models::StockMovement> = stmt
-            .query_map([], |r| {
-                Ok(crate::models::StockMovement {
-                    id: r.get(0)?,
-                    product_id: r.get(1)?,
-                    variant_id: r.get(2)?,
-                    change_qty: r.get(3)?,
-                    previous_stock: r.get(4)?,
-                    new_stock: r.get(5)?,
-                    reason: r.get(6)?,
-                    reference_id: r.get(7)?,
-                    note: r.get(8)?,
-                    created_at: r.get(9)?,
-                })
-            })?
-            .collect::<Result<_, _>>()?;
-        for m in rows {
-            enqueue_sync(conn, "stock_movement", &m.id, "upsert", &serde_json::to_string(&m)?)?;
-        }
-    }
-    // Shop Profile
-    {
-        let shop_dirty: Option<String> = conn
-            .query_row(
-                "SELECT data_json FROM shop_profile
-                 WHERE id = 1 AND sync_status = 'dirty'
-                   AND NOT EXISTS (SELECT 1 FROM sync_queue q WHERE q.entity_type = 'shop' AND q.entity_id = 'shop')",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(json) = shop_dirty {
-            enqueue_sync(conn, "shop", "shop", "upsert", &json)?;
-        }
-    }
-    Ok(())
-}
-
-pub fn list_sync_queue(conn: &Connection, limit: i64) -> AppResult<Vec<SyncQueueItem>> {
-    enqueue_missing_dirty(conn)?;
-    let mut stmt = conn.prepare(
-        "SELECT id, entity_type, entity_id, action, payload_json, retry_count, created_at
-         FROM sync_queue
-         ORDER BY created_at ASC
-         LIMIT ?1",
-    )?;
-    let rows = stmt
-        .query_map([limit], |r| {
-            Ok(SyncQueueItem {
-                id: r.get(0)?,
-                entity_type: r.get(1)?,
-                entity_id: r.get(2)?,
-                action: r.get(3)?,
-                payload_json: r.get(4)?,
-                retry_count: r.get(5)?,
-                created_at: r.get(6)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
-}
-
-pub fn count_pending_sync(conn: &Connection) -> AppResult<i64> {
-    enqueue_missing_dirty(conn)?;
-    Ok(conn.query_row("SELECT COUNT(*) FROM sync_queue", [], |r| r.get(0))?)
-}
-
-pub fn mark_all_dirty(conn: &Connection) -> AppResult<()> {
-    conn.execute_batch(
-        "UPDATE products SET sync_status = 'dirty' WHERE is_deleted = 0;
-         UPDATE customers SET sync_status = 'dirty' WHERE is_deleted = 0;
-         UPDATE sales_records SET sync_status = 'dirty';
-         UPDATE categories SET sync_status = 'dirty' WHERE is_deleted = 0;
-         UPDATE stock_movements SET sync_status = 'dirty';
-         UPDATE shop_profile SET sync_status = 'dirty' WHERE id = 1;
-         DELETE FROM app_settings WHERE key = 'last_sync_at';",
-    )?;
-    Ok(())
-}
-
-pub fn mark_queue_items_synced(conn: &Connection, ids: &[String]) -> AppResult<()> {
-    for id in ids {
-        let meta: Option<(String, String)> = conn
-            .query_row(
-                "SELECT entity_type, entity_id FROM sync_queue WHERE id = ?1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((entity_type, entity_id)) = meta {
-            match entity_type.as_str() {
-                "product" => {
-                    conn.execute("UPDATE products SET sync_status = 'synced' WHERE id = ?1", [&entity_id])?;
-                }
-                "customer" => {
-                    conn.execute("UPDATE customers SET sync_status = 'synced' WHERE id = ?1", [&entity_id])?;
-                }
-                "sale" => {
-                    conn.execute("UPDATE sales_records SET sync_status = 'synced' WHERE id = ?1", [&entity_id])?;
-                }
-                "category" => {
-                    conn.execute("UPDATE categories SET sync_status = 'synced' WHERE id = ?1", [&entity_id])?;
-                }
-                "shop" => {
-                    conn.execute("UPDATE shop_profile SET sync_status = 'synced' WHERE id = 1", [])?;
-                }
-                "stock_movement" => {
-                    conn.execute("UPDATE stock_movements SET sync_status = 'synced' WHERE id = ?1", [&entity_id])?;
-                }
-                _ => {}
-            }
-        }
-        conn.execute("DELETE FROM sync_queue WHERE id = ?1", [id])?;
-    }
-    Ok(())
-}
-
-pub fn increment_queue_retry(conn: &Connection, id: &str) -> AppResult<()> {
-    conn.execute(
-        "UPDATE sync_queue SET retry_count = retry_count + 1 WHERE id = ?1",
-        [id],
-    )?;
-    Ok(())
-}
+/* ------------------------------------------------------------ settings */
 
 pub fn get_settings_batch(conn: &Connection, keys: &[String]) -> AppResult<HashMap<String, String>> {
     let mut out = HashMap::new();
     let mut stmt = conn.prepare("SELECT value FROM app_settings WHERE key = ?1")?;
     for key in keys {
-        if let Ok(val) = stmt.query_row([key], |r| r.get::<_, String>(0)) {
+        if let Some(val) = stmt.query_row([key], |r| r.get::<_, String>(0)).optional()? {
             out.insert(key.clone(), val);
         }
     }
@@ -263,622 +46,843 @@ pub fn set_settings_batch(conn: &Connection, entries: &HashMap<String, String>) 
     Ok(())
 }
 
+/* ---------------------------------------------------------- tombstones */
+
+/// Queue a delete for the cloud. `entity`: product | sale | khata | table | heldOrder.
+/// `reference`: the server id when known, else the local id (= cloud clientId).
+pub fn add_tombstone(conn: &Connection, entity: &str, reference: &str) -> AppResult<()> {
+    if reference.trim().is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO sync_tombstones (entity, ref, deleted_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(entity, ref) DO UPDATE SET deleted_at = excluded.deleted_at",
+        params![entity, reference, now_rfc3339()],
+    )?;
+    Ok(())
+}
+
+fn has_tombstone(conn: &Connection, entity: &str, refs: &[&str]) -> AppResult<bool> {
+    for r in refs.iter().filter(|r| !r.is_empty()) {
+        let hit: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_tombstones WHERE entity = ?1 AND ref = ?2)",
+            params![entity, r],
+            |row| row.get(0),
+        )?;
+        if hit {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/* -------------------------------------------------------------- outbox */
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Tombstone {
+    pub entity: String,
+    #[serde(rename = "ref")]
+    pub reference: String,
+}
+
+/// A product to push plus the stock it had *before* this device's unpushed
+/// movements (`base_stock`). New products are created in the cloud with the
+/// base stock and the movements then bring it to the current value.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutProduct {
+    #[serde(flatten)]
+    pub product: Product,
+    pub base_stock: f64,
+    /// variant id → base stock
+    pub variant_base_stock: HashMap<String, f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OutCategory {
+    pub id: String,
+    pub name: String,
+    /// Set for a subcategory: its parent category name.
+    pub category_name: Option<String>,
+    pub deleted: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncOutbox {
+    pub products: Vec<OutProduct>,
+    pub sales: Vec<SaleRecord>,
+    pub khata: Vec<KhataEntry>,
+    pub tables: Vec<DiningTable>,
+    pub held_orders: Vec<HeldOrder>,
+    pub stock_movements: Vec<StockMovement>,
+    pub categories: Vec<OutCategory>,
+    pub shop: Option<ShopProfile>,
+    pub deleted: Vec<Tombstone>,
+}
+
+impl SyncOutbox {
+    pub fn is_empty(&self) -> bool {
+        self.products.is_empty()
+            && self.sales.is_empty()
+            && self.khata.is_empty()
+            && self.tables.is_empty()
+            && self.held_orders.is_empty()
+            && self.stock_movements.is_empty()
+            && self.categories.is_empty()
+            && self.shop.is_none()
+            && self.deleted.is_empty()
+    }
+}
+
+/// Unpushed stock deltas per `(product_id, variant_id or "")`.
+fn pending_deltas(conn: &Connection) -> AppResult<HashMap<(String, String), f64>> {
+    let mut stmt = conn.prepare(
+        "SELECT product_id, COALESCE(variant_id, ''), SUM(change_qty) FROM stock_movements
+          WHERE sync_status = 'dirty' GROUP BY product_id, COALESCE(variant_id, '')",
+    )?;
+    let rows = stmt.query_map([], |r| Ok(((r.get::<_, String>(0)?, r.get::<_, String>(1)?), r.get::<_, f64>(2)?)))?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (k, v) = row?;
+        out.insert(k, v);
+    }
+    Ok(out)
+}
+
+fn dirty_ids(conn: &Connection, table: &str, limit: i64) -> AppResult<Vec<String>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id FROM {table} WHERE sync_status = 'dirty' ORDER BY updated_at LIMIT ?1"
+    ))?;
+    let ids = stmt.query_map([limit], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(ids)
+}
+
+/// Up to `limit` rows per entity that need pushing.
+pub fn collect_outbox(conn: &Connection, limit: i64) -> AppResult<SyncOutbox> {
+    let limit = limit.clamp(1, 500);
+    let mut out = SyncOutbox::default();
+
+    let deltas = pending_deltas(conn)?;
+    for id in dirty_ids(conn, "products", limit)? {
+        let Ok(product) = super::products::get_product(conn, &id) else { continue };
+        let base_stock = product.stock_qty - deltas.get(&(id.clone(), String::new())).copied().unwrap_or(0.0);
+        let variant_base_stock = product
+            .variants
+            .iter()
+            .map(|v| (v.id.clone(), v.stock_qty - deltas.get(&(id.clone(), v.id.clone())).copied().unwrap_or(0.0)))
+            .collect();
+        out.products.push(OutProduct { product, base_stock, variant_base_stock });
+    }
+
+    // Voided bills never go up (their tombstone deletes the cloud copy).
+    conn.execute("UPDATE sales_records SET sync_status = 'synced' WHERE sync_status = 'dirty' AND is_voided = 1", [])?;
+    for id in dirty_ids(conn, "sales_records", limit)? {
+        if let Ok(sale) = super::sales::get_sale(conn, &id) {
+            out.sales.push(sale);
+        }
+    }
+    for id in dirty_ids(conn, "khata_entries", limit)? {
+        if let Some(k) = super::khata::get_entry(conn, &id)? {
+            out.khata.push(k);
+        }
+    }
+    for id in dirty_ids(conn, "dining_tables", limit)? {
+        if let Some(t) = super::tables::get_table(conn, &id)? {
+            out.tables.push(t);
+        }
+    }
+    for id in dirty_ids(conn, "held_orders", limit)? {
+        if let Some(h) = super::held_orders::get_held(conn, &id)? {
+            out.held_orders.push(h);
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, product_id, variant_id, change_qty, previous_stock, new_stock, reason, reference_id, note, created_at
+               FROM stock_movements WHERE sync_status = 'dirty' ORDER BY created_at LIMIT ?1",
+        )?;
+        out.stock_movements = stmt
+            .query_map([limit], |r| {
+                Ok(StockMovement {
+                    id: r.get(0)?,
+                    product_id: r.get(1)?,
+                    variant_id: r.get(2)?,
+                    change_qty: r.get(3)?,
+                    previous_stock: r.get(4)?,
+                    new_stock: r.get(5)?,
+                    reason: r.get(6)?,
+                    reference_id: r.get(7)?,
+                    note: r.get(8)?,
+                    created_at: r.get(9)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, name, NULL, is_deleted, updated_at FROM categories WHERE sync_status IN ('dirty', 'deleted')
+             UNION ALL
+             SELECT s.id, s.name, c.name, s.is_deleted, s.updated_at FROM subcategories s
+               JOIN categories c ON c.id = s.category_id
+              WHERE s.sync_status IN ('dirty', 'deleted')
+             LIMIT ?1",
+        )?;
+        out.categories = stmt
+            .query_map([limit], |r| {
+                Ok(OutCategory {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    category_name: r.get(2)?,
+                    deleted: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+    }
+
+    let shop_dirty: bool = conn
+        .query_row("SELECT sync_status = 'dirty' FROM shop_profile WHERE id = 1", [], |r| r.get(0))
+        .optional()?
+        .unwrap_or(false);
+    if shop_dirty {
+        out.shop = Some(super::shop::get_shop_profile(conn)?);
+    }
+
+    {
+        let mut stmt = conn.prepare("SELECT entity, ref FROM sync_tombstones ORDER BY deleted_at LIMIT ?1")?;
+        out.deleted = stmt
+            .query_map([limit], |r| Ok(Tombstone { entity: r.get(0)?, reference: r.get(1)? }))?
+            .collect::<Result<_, _>>()?;
+    }
+    Ok(out)
+}
+
+/// What the cloud accepted. `(id, updated_at)` pairs: a row edited again
+/// while the push was in flight keeps `dirty` and goes up next time.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct SyncPullPayload {
-    pub products: Vec<Value>,
-    pub customers: Vec<Value>,
-    pub sales: Vec<Value>,
-    pub categories: Vec<Value>,
-    pub stock_movements: Vec<Value>,
-    pub shop: Option<Value>,
+pub struct PushedAck {
+    pub products: Vec<(String, String)>,
+    pub sales: Vec<(String, String)>,
+    pub khata: Vec<(String, String)>,
+    pub tables: Vec<(String, String)>,
+    pub held_orders: Vec<(String, String)>,
+    pub stock_movements: Vec<String>,
+    pub categories: Vec<(String, String)>,
+    pub shop_updated_at: Option<String>,
+    pub deleted: Vec<Tombstone>,
+    /// Bill numbers the server changed because another device used them.
+    pub renamed_sales: Vec<SaleRename>,
 }
 
-fn str_field(v: &Value, key: &str) -> String {
-    v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string()
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaleRename {
+    pub id: String,
+    pub bill_number: String,
 }
 
-fn f64_field(v: &Value, key: &str) -> f64 {
-    v.get(key).and_then(|x| x.as_f64()).unwrap_or(0.0)
-}
-
-fn bool_field(v: &Value, key: &str, default: bool) -> bool {
-    v.get(key).and_then(|x| x.as_bool()).unwrap_or(default)
-}
-
-fn should_apply_remote(local_updated_at: Option<String>, remote_updated_at: &str) -> bool {
-    match local_updated_at {
-        None => true,
-        Some(local) if local.is_empty() => true,
-        Some(local) => remote_updated_at >= local.as_str(),
-    }
-}
-
-/// Merge pulled Firestore records into local SQLite using Last-Write-Wins (`updatedAt`)
-/// without re-enqueueing them into `sync_queue`.
-pub fn apply_sync_pull(conn: &Connection, payload: &SyncPullPayload) -> AppResult<usize> {
-    let mut applied = 0usize;
-
-    // 1) Products (+ variants)
-    for p in &payload.products {
-        let id = str_field(p, "id");
-        if id.is_empty() {
-            continue;
+pub fn mark_pushed(conn: &Connection, ack: &PushedAck) -> AppResult<usize> {
+    let mut n = 0;
+    let mut mark = |table: &str, rows: &[(String, String)]| -> AppResult<()> {
+        let mut stmt = conn.prepare(&format!(
+            "UPDATE {table} SET sync_status = 'synced' WHERE id = ?1 AND updated_at = ?2 AND sync_status = 'dirty'"
+        ))?;
+        for (id, at) in rows {
+            n += stmt.execute(params![id, at])?;
         }
-        let remote_updated = str_field(p, "updatedAt");
-        let local_updated: Option<String> = conn
-            .query_row("SELECT updated_at FROM products WHERE id = ?1", [&id], |r| r.get(0))
-            .optional()?;
-        if !should_apply_remote(local_updated, &remote_updated) {
-            continue;
-        }
-        if bool_field(p, "isDeleted", false) {
-            conn.execute(
-                "UPDATE products SET is_deleted = 1, is_active = 0, updated_at = ?2, sync_status = 'synced' WHERE id = ?1",
-                params![id, remote_updated],
+        Ok(())
+    };
+    mark("products", &ack.products)?;
+    mark("sales_records", &ack.sales)?;
+    mark("khata_entries", &ack.khata)?;
+    mark("dining_tables", &ack.tables)?;
+    mark("held_orders", &ack.held_orders)?;
+    for (id, at) in &ack.categories {
+        for table in ["categories", "subcategories"] {
+            n += conn.execute(
+                &format!("UPDATE {table} SET sync_status = 'synced' WHERE id = ?1 AND updated_at = ?2 AND sync_status IN ('dirty', 'deleted')"),
+                params![id, at],
             )?;
-            applied += 1;
+        }
+    }
+    {
+        let mut stmt = conn.prepare("UPDATE stock_movements SET sync_status = 'synced' WHERE id = ?1")?;
+        for id in &ack.stock_movements {
+            n += stmt.execute([id])?;
+        }
+    }
+    if let Some(at) = &ack.shop_updated_at {
+        n += conn.execute(
+            "UPDATE shop_profile SET sync_status = 'synced' WHERE id = 1 AND updated_at = ?1",
+            [at],
+        )?;
+    }
+    {
+        let mut stmt = conn.prepare("DELETE FROM sync_tombstones WHERE entity = ?1 AND ref = ?2")?;
+        for t in &ack.deleted {
+            n += stmt.execute(params![t.entity, t.reference])?;
+        }
+    }
+    for r in &ack.renamed_sales {
+        rename_sale(conn, &r.id, &r.bill_number)?;
+    }
+    Ok(n)
+}
+
+/// The cloud stored this sale under another bill number (two devices used the
+/// same number offline). Update the sale and its khata debit; nothing is re-pushed.
+fn rename_sale(conn: &Connection, sale_id: &str, bill_number: &str) -> AppResult<()> {
+    let old: Option<String> = conn
+        .query_row("SELECT bill_number FROM sales_records WHERE id = ?1", [sale_id], |r| r.get(0))
+        .optional()?;
+    let Some(old) = old else { return Ok(()) };
+    if old == bill_number {
+        return Ok(());
+    }
+    conn.execute("UPDATE sales_records SET bill_number = ?2 WHERE id = ?1", params![sale_id, bill_number])?;
+    conn.execute(
+        "UPDATE khata_entries SET bill_number = ?2, note = 'Bill ' || ?2 WHERE id = ?1",
+        params![format!("khata_{sale_id}"), bill_number],
+    )?;
+    Ok(())
+}
+
+/* --------------------------------------------------------------- inbox */
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InCategory {
+    pub name: String,
+    #[serde(default)]
+    pub category_name: Option<String>,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InDeleted {
+    pub entity: String,
+    /// Server id, or `*` (with entity `sale`) = "clear sales history".
+    pub id: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub deleted_at: String,
+}
+
+/// One pulled page, already mapped to local shapes by the TS mappers.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SyncInbox {
+    pub products: Vec<Product>,
+    pub sales: Vec<SaleRecord>,
+    pub khata: Vec<KhataEntry>,
+    pub tables: Vec<DiningTable>,
+    pub held_orders: Vec<HeldOrder>,
+    pub categories: Vec<InCategory>,
+    /// Full profile (TS merges cloud fields over the local profile).
+    pub shop: Option<ShopProfile>,
+    pub deleted: Vec<InDeleted>,
+}
+
+#[derive(Debug, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyResult {
+    pub applied: usize,
+    /// Rows skipped because they have local changes still waiting to be pushed.
+    pub kept_local: usize,
+    pub deleted: usize,
+}
+
+/// Local id for a cloud row: an existing row with this server id, else `id`.
+fn resolve_local_id(conn: &Connection, table: &str, id: &str, server_id: &str) -> AppResult<(String, Option<String>)> {
+    let mut found: Option<(String, String)> = conn
+        .query_row(&format!("SELECT id, sync_status FROM {table} WHERE id = ?1"), [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    if found.is_none() && !server_id.is_empty() {
+        found = conn
+            .query_row(
+                &format!("SELECT id, sync_status FROM {table} WHERE server_id = ?1 LIMIT 1"),
+                [server_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+    }
+    Ok(match found {
+        Some((local, status)) => (local, Some(status)),
+        None => (id.to_string(), None),
+    })
+}
+
+pub fn apply_inbox(conn: &Connection, inbox: &SyncInbox) -> AppResult<ApplyResult> {
+    let mut res = ApplyResult::default();
+    let deltas = pending_deltas(conn)?;
+
+    // ---- products (stock = cloud stock + this device's unpushed deltas)
+    for p in &inbox.products {
+        if has_tombstone(conn, "product", &[p.id.as_str(), p.server_id.as_str()])? {
             continue;
         }
-        let created_at = {
-            let c = str_field(p, "createdAt");
-            if c.is_empty() { remote_updated.clone() } else { c }
-        };
+        let (local_id, status) = resolve_local_id(conn, "products", &p.id, &p.server_id)?;
+        if status.as_deref() == Some("dirty") {
+            res.kept_local += 1;
+            continue;
+        }
+        let stock = p.stock_qty + deltas.get(&(local_id.clone(), String::new())).copied().unwrap_or(0.0);
+        let now = if p.updated_at.is_empty() { now_rfc3339() } else { p.updated_at.clone() };
+        let created = if p.created_at.is_empty() { now.clone() } else { p.created_at.clone() };
         conn.execute(
-            "INSERT INTO products (id, name, sku, barcode, price, cost_price, category, sub_category,
-                unit, image_path, image_base64, track_inventory, stock_qty, low_stock_threshold,
-                is_active, is_deleted, created_at, updated_at, sync_status)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,0,?16,?17,'synced')
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name, sku = excluded.sku, barcode = excluded.barcode,
-                price = excluded.price, cost_price = excluded.cost_price,
-                category = excluded.category, sub_category = excluded.sub_category,
-                unit = excluded.unit, image_base64 = excluded.image_base64,
-                track_inventory = excluded.track_inventory, stock_qty = excluded.stock_qty,
-                low_stock_threshold = excluded.low_stock_threshold,
-                is_active = excluded.is_active, is_deleted = 0,
-                updated_at = excluded.updated_at, sync_status = 'synced'",
+            "INSERT INTO products (id, name, sku, barcode, price, cost_price, category, sub_category, unit,
+                image_path, image_base64, track_inventory, stock_qty, low_stock_threshold, is_active,
+                created_at, updated_at, mrp, tax_rate, image_url, server_id, is_deleted, sync_status)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'','',?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,0,'synced')
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, sku=excluded.sku, barcode=excluded.barcode,
+                price=excluded.price, cost_price=excluded.cost_price, category=excluded.category,
+                sub_category=excluded.sub_category, unit=excluded.unit, track_inventory=excluded.track_inventory,
+                stock_qty=excluded.stock_qty, low_stock_threshold=excluded.low_stock_threshold,
+                is_active=excluded.is_active, updated_at=excluded.updated_at, mrp=excluded.mrp,
+                tax_rate=excluded.tax_rate, image_url=excluded.image_url, server_id=excluded.server_id,
+                is_deleted=0, sync_status='synced'",
             params![
-                id,
-                str_field(p, "name"),
-                str_field(p, "sku"),
-                str_field(p, "barcode"),
-                f64_field(p, "price"),
-                f64_field(p, "costPrice"),
-                {
-                    let c = str_field(p, "category");
-                    if c.is_empty() { "General".into() } else { c }
-                },
-                str_field(p, "subCategory"),
-                {
-                    let u = str_field(p, "unit");
-                    if u.is_empty() { "item".into() } else { u }
-                },
-                str_field(p, "imagePath"),
-                str_field(p, "imageBase64"),
-                bool_field(p, "trackInventory", false),
-                f64_field(p, "stockQty"),
-                f64_field(p, "lowStockThreshold"),
-                bool_field(p, "isActive", true),
-                created_at,
-                remote_updated,
+                local_id, p.name, p.sku, p.barcode, p.price, p.cost_price,
+                if p.category.is_empty() { "General" } else { p.category.as_str() },
+                p.sub_category, if p.unit.is_empty() { "item" } else { p.unit.as_str() },
+                p.track_inventory, stock, p.low_stock_threshold, p.is_active, created, now,
+                p.mrp, p.tax_rate, p.image_url, p.server_id
             ],
         )?;
-        if let Some(variants) = p.get("variants").and_then(|v| v.as_array()) {
-            conn.execute("DELETE FROM product_variants WHERE product_id = ?1", [&id])?;
-            for (idx, var) in variants.iter().enumerate() {
-                let vid = str_field(var, "id");
-                if vid.is_empty() {
-                    continue;
-                }
-                conn.execute(
-                    "INSERT INTO product_variants (id, product_id, name, sku, barcode, price, cost_price, stock_qty, low_stock_threshold, sort_order)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                    params![
-                        vid,
-                        id,
-                        str_field(var, "name"),
-                        str_field(var, "sku"),
-                        str_field(var, "barcode"),
-                        f64_field(var, "price"),
-                        f64_field(var, "costPrice"),
-                        f64_field(var, "stockQty"),
-                        f64_field(var, "lowStockThreshold"),
-                        idx as i64,
-                    ],
-                )?;
+        // Variants: the cloud list replaces the local one.
+        let keep: Vec<String> = p.variants.iter().map(|v| v.id.clone()).collect();
+        {
+            let mut stmt = conn.prepare("SELECT id FROM product_variants WHERE product_id = ?1")?;
+            let existing: Vec<String> = stmt.query_map([&local_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            for old in existing.iter().filter(|id| !keep.contains(id)) {
+                conn.execute("DELETE FROM product_variants WHERE id = ?1", [old])?;
             }
         }
-        applied += 1;
+        for (idx, v) in p.variants.iter().enumerate() {
+            let vstock = v.stock_qty + deltas.get(&(local_id.clone(), v.id.clone())).copied().unwrap_or(0.0);
+            conn.execute(
+                "INSERT INTO product_variants (id, product_id, name, sku, barcode, price, cost_price,
+                    stock_qty, low_stock_threshold, sort_order, server_id)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                 ON CONFLICT(id) DO UPDATE SET product_id=excluded.product_id, name=excluded.name, sku=excluded.sku,
+                    barcode=excluded.barcode, price=excluded.price, cost_price=excluded.cost_price,
+                    stock_qty=excluded.stock_qty, low_stock_threshold=excluded.low_stock_threshold,
+                    sort_order=excluded.sort_order, server_id=excluded.server_id",
+                params![v.id, local_id, v.name, v.sku, v.barcode, v.price, v.cost_price, vstock, v.low_stock_threshold, idx as i64, v.server_id],
+            )?;
+        }
+        res.applied += 1;
     }
 
-    // 2) Customers
-    for c in &payload.customers {
-        let id = str_field(c, "id");
-        if id.is_empty() {
+    // ---- sales (import mode: stock arrives through products)
+    for s in &inbox.sales {
+        if has_tombstone(conn, "sale", &[s.id.as_str(), s.server_id.as_str()])? {
             continue;
         }
-        let remote_updated = str_field(c, "updatedAt");
-        let local_updated: Option<String> = conn
-            .query_row("SELECT updated_at FROM customers WHERE id = ?1", [&id], |r| r.get(0))
-            .optional()?;
-        if !should_apply_remote(local_updated, &remote_updated) {
+        let (local_id, status) = resolve_local_id(conn, "sales_records", &s.id, &s.server_id)?;
+        if status.as_deref() == Some("dirty") {
+            res.kept_local += 1;
             continue;
         }
-        let created_at = {
-            let ca = str_field(c, "createdAt");
-            if ca.is_empty() { remote_updated.clone() } else { ca }
-        };
-        conn.execute(
-            "INSERT INTO customers (id, name, phone, email, address, notes, due_balance, total_spent, visit_count, is_deleted, created_at, updated_at, sync_status)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'synced')
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name, phone = excluded.phone, email = excluded.email,
-                address = excluded.address, notes = excluded.notes,
-                due_balance = excluded.due_balance, total_spent = excluded.total_spent,
-                visit_count = excluded.visit_count, is_deleted = excluded.is_deleted,
-                updated_at = excluded.updated_at, sync_status = 'synced'",
-            params![
-                id,
-                str_field(c, "name"),
-                str_field(c, "phone"),
-                str_field(c, "email"),
-                str_field(c, "address"),
-                str_field(c, "notes"),
-                f64_field(c, "dueBalance"),
-                f64_field(c, "totalSpent"),
-                c.get("visitCount").and_then(|x| x.as_i64()).unwrap_or(0),
-                if bool_field(c, "isDeleted", false) { 1 } else { 0 },
-                created_at,
-                remote_updated,
-            ],
-        )?;
-        applied += 1;
+        let mut sale = s.clone();
+        sale.id = local_id;
+        super::sales::upsert_synced_sale(conn, &sale)?;
+        res.applied += 1;
     }
 
-    // 3) Sales records
-    for s in &payload.sales {
-        let id = str_field(s, "id");
-        if id.is_empty() {
+    // ---- khata, tables, held orders
+    for k in &inbox.khata {
+        if has_tombstone(conn, "khata", &[k.id.as_str()])? {
             continue;
         }
-        let remote_updated = {
-            let u = str_field(s, "updatedAt");
-            if u.is_empty() { str_field(s, "createdAt") } else { u }
-        };
-        let local_updated: Option<String> = conn
-            .query_row("SELECT updated_at FROM sales_records WHERE id = ?1", [&id], |r| r.get(0))
-            .optional()?;
-        if !should_apply_remote(local_updated, &remote_updated) {
+        if super::khata::upsert_synced(conn, k)? {
+            res.applied += 1;
+        } else {
+            res.kept_local += 1;
+        }
+    }
+    for t in &inbox.tables {
+        if has_tombstone(conn, "table", &[t.id.as_str()])? {
             continue;
         }
-        let items_json = s.get("items").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
-        let shop_json = s.get("shop").map(|v| v.to_string()).unwrap_or_else(|| "{}".into());
-        conn.execute(
-            "INSERT INTO sales_records (id, bill_number, bill_date, created_at, customer_name, customer_phone,
-                subtotal, discount_amount, tax_rate, tax_label, tax_inclusive, tax_amount, total_amount,
-                paid_amount, customer_id, payment_method, items_json, shop_json, sync_status, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,'synced',?19)
-             ON CONFLICT(id) DO UPDATE SET
-                customer_name = excluded.customer_name,
-                customer_phone = excluded.customer_phone,
-                customer_id = excluded.customer_id,
-                paid_amount = excluded.paid_amount,
-                payment_method = excluded.payment_method,
-                updated_at = excluded.updated_at,
-                sync_status = 'synced'",
-            params![
-                id,
-                str_field(s, "billNumber"),
-                str_field(s, "billDate"),
-                str_field(s, "createdAt"),
-                str_field(s, "customerName"),
-                str_field(s, "customerPhone"),
-                f64_field(s, "subtotal"),
-                f64_field(s, "discountAmount"),
-                f64_field(s, "taxRate"),
-                {
-                    let tl = str_field(s, "taxLabel");
-                    if tl.is_empty() { "Tax".into() } else { tl }
-                },
-                bool_field(s, "taxInclusive", false),
-                f64_field(s, "taxAmount"),
-                f64_field(s, "totalAmount"),
-                f64_field(s, "paidAmount"),
-                str_field(s, "customerId"),
-                {
-                    let pm = str_field(s, "paymentMethod");
-                    if pm.is_empty() { "cash".into() } else { pm }
-                },
-                items_json,
-                shop_json,
-                remote_updated,
-            ],
-        )?;
-        applied += 1;
+        if super::tables::upsert_synced(conn, t)? {
+            res.applied += 1;
+        } else {
+            res.kept_local += 1;
+        }
+    }
+    for h in &inbox.held_orders {
+        if has_tombstone(conn, "heldOrder", &[h.id.as_str()])? {
+            continue;
+        }
+        if super::held_orders::upsert_synced(conn, h)? {
+            res.applied += 1;
+        } else {
+            res.kept_local += 1;
+        }
     }
 
-    // 4) Categories (+ subcategories)
-    for cat in &payload.categories {
-        let id = str_field(cat, "id");
-        if id.is_empty() {
-            continue;
+    // ---- categories (by name, case-insensitive)
+    for c in &inbox.categories {
+        apply_category(conn, c)?;
+    }
+
+    // ---- shop profile (skipped while a local edit is waiting)
+    if let Some(shop) = &inbox.shop {
+        let dirty: bool = conn
+            .query_row("SELECT sync_status = 'dirty' FROM shop_profile WHERE id = 1", [], |r| r.get(0))
+            .optional()?
+            .unwrap_or(false);
+        if dirty {
+            res.kept_local += 1;
+        } else {
+            super::shop::save_synced_profile(conn, shop)?;
+            res.applied += 1;
         }
-        let remote_updated = str_field(cat, "updatedAt");
-        let local_updated: Option<String> = conn
-            .query_row("SELECT updated_at FROM categories WHERE id = ?1", [&id], |r| r.get(0))
-            .optional()?;
-        if !should_apply_remote(local_updated, &remote_updated) {
-            continue;
-        }
-        let is_deleted = if bool_field(cat, "isDeleted", false) { 1 } else { 0 };
-        conn.execute(
-            "INSERT INTO categories (id, name, color_hex, sort_order, is_deleted, updated_at, sync_status)
-             VALUES (?1,?2,?3,?4,?5,?6,'synced')
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name, color_hex = excluded.color_hex, sort_order = excluded.sort_order,
-                is_deleted = excluded.is_deleted, updated_at = excluded.updated_at, sync_status = 'synced'",
-            params![
-                id,
-                str_field(cat, "name"),
-                {
-                    let ch = str_field(cat, "colorHex");
-                    if ch.is_empty() { "#1976d2".into() } else { ch }
-                },
-                cat.get("sortOrder").and_then(|x| x.as_i64()).unwrap_or(0),
-                is_deleted,
-                remote_updated,
-            ],
-        )?;
-        if let Some(subs) = cat.get("subcategories").and_then(|v| v.as_array()) {
-            let mut keep_sids: Vec<String> = Vec::new();
-            for sub in subs {
-                let sid = str_field(sub, "id");
-                if sid.is_empty() {
-                    continue;
-                }
-                keep_sids.push(sid.clone());
-                conn.execute(
-                    "INSERT INTO subcategories (id, category_id, name, sort_order, is_deleted, updated_at, sync_status)
-                     VALUES (?1,?2,?3,?4,0,?5,'synced')
-                     ON CONFLICT(id) DO UPDATE SET
-                        name = excluded.name, sort_order = excluded.sort_order, is_deleted = 0,
-                        updated_at = excluded.updated_at, sync_status = 'synced'",
-                    params![
-                        sid,
-                        id,
-                        str_field(sub, "name"),
-                        sub.get("sortOrder").and_then(|x| x.as_i64()).unwrap_or(0),
-                        remote_updated,
-                    ],
-                )?;
-            }
-            let mut existing_stmt = conn.prepare("SELECT id FROM subcategories WHERE category_id = ?1 AND is_deleted = 0")?;
-            let existing_ids: Vec<String> = existing_stmt.query_map([&id], |r| r.get(0))?.collect::<Result<_, _>>()?;
-            for old_sid in existing_ids {
-                if !keep_sids.contains(&old_sid) {
+    }
+
+    // ---- cloud deletes
+    for d in &inbox.deleted {
+        res.deleted += apply_delete(conn, d)?;
+    }
+    Ok(res)
+}
+
+fn apply_category(conn: &Connection, c: &InCategory) -> AppResult<()> {
+    let now = now_rfc3339();
+    match &c.category_name {
+        None => {
+            let existing: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT id, sync_status FROM categories WHERE name = ?1 COLLATE NOCASE LIMIT 1",
+                    [&c.name],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match existing {
+                Some((_, status)) if status != "synced" => {}
+                Some((id, _)) => {
                     conn.execute(
-                        "UPDATE subcategories SET is_deleted = 1, updated_at = ?1, sync_status = 'synced' WHERE id = ?2",
-                        params![remote_updated, old_sid],
+                        "UPDATE categories SET is_deleted = ?2, updated_at = ?3 WHERE id = ?1",
+                        params![id, c.deleted, now],
                     )?;
                 }
+                None if !c.deleted => {
+                    conn.execute(
+                        "INSERT INTO categories (id, name, color_hex, sort_order, is_deleted, updated_at, sync_status)
+                         VALUES (?1, ?2, '#EA335D', 0, 0, ?3, 'synced')",
+                        params![new_id(), c.name, now],
+                    )?;
+                }
+                None => {}
             }
         }
-        applied += 1;
-    }
-
-    // 5) Shop Profile
-    if let Some(shop_val) = &payload.shop {
-        let remote_updated = str_field(shop_val, "updatedAt");
-        let local_updated: Option<String> = conn
-            .query_row("SELECT updated_at FROM shop_profile WHERE id = 1", [], |r| r.get(0))
-            .optional()?;
-        if should_apply_remote(local_updated, &remote_updated) {
-            if let Ok(profile) = serde_json::from_value::<crate::models::ShopProfile>(shop_val.clone()) {
-                let json = serde_json::to_string(&profile)?;
-                conn.execute(
-                    "INSERT INTO shop_profile (id, data_json, sync_status, updated_at, logo_base64)
-                     VALUES (1, ?1, 'synced', ?2, ?3)
-                     ON CONFLICT(id) DO UPDATE SET
-                        data_json = excluded.data_json,
-                        sync_status = 'synced',
-                        updated_at = excluded.updated_at,
-                        logo_base64 = excluded.logo_base64",
-                    params![json, remote_updated, profile.logo_base64],
-                )?;
-                applied += 1;
+        Some(parent) => {
+            let parent_id: Option<String> = conn
+                .query_row("SELECT id FROM categories WHERE name = ?1 COLLATE NOCASE LIMIT 1", [parent], |r| r.get(0))
+                .optional()?;
+            let parent_id = match parent_id {
+                Some(id) => id,
+                None if c.deleted => return Ok(()),
+                None => {
+                    let id = new_id();
+                    conn.execute(
+                        "INSERT INTO categories (id, name, color_hex, sort_order, is_deleted, updated_at, sync_status)
+                         VALUES (?1, ?2, '#EA335D', 0, 0, ?3, 'synced')",
+                        params![id, parent, now],
+                    )?;
+                    id
+                }
+            };
+            let existing: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT id, sync_status FROM subcategories WHERE category_id = ?1 AND name = ?2 COLLATE NOCASE LIMIT 1",
+                    params![parent_id, c.name],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match existing {
+                Some((_, status)) if status != "synced" => {}
+                Some((id, _)) => {
+                    conn.execute(
+                        "UPDATE subcategories SET is_deleted = ?2, updated_at = ?3 WHERE id = ?1",
+                        params![id, c.deleted, now],
+                    )?;
+                }
+                None if !c.deleted => {
+                    conn.execute(
+                        "INSERT INTO subcategories (id, category_id, name, sort_order, is_deleted, updated_at, sync_status)
+                         VALUES (?1, ?2, ?3, 0, 0, ?4, 'synced')",
+                        params![new_id(), parent_id, c.name, now],
+                    )?;
+                }
+                None => {}
             }
         }
     }
+    Ok(())
+}
 
-    // 6) Stock Movements
-    for m in &payload.stock_movements {
-        let id = str_field(m, "id");
-        if id.is_empty() {
-            continue;
+fn apply_delete(conn: &Connection, d: &InDeleted) -> AppResult<usize> {
+    let client = d.client_id.clone().unwrap_or_default();
+    let refs = [d.id.as_str(), client.as_str()];
+    let mut n = 0;
+    match d.entity.as_str() {
+        "sale" if d.id == "*" => {
+            // "Clear sales history" on another device: drop every sale up to then
+            // that is not still waiting to be pushed from here.
+            n += conn.execute(
+                "DELETE FROM sales_records WHERE sync_status <> 'dirty' AND is_voided = 0
+                   AND (?1 = '' OR julianday(created_at) <= julianday(?1))",
+                [&d.deleted_at],
+            )?;
         }
-        let created_at = str_field(m, "createdAt");
-        let updated_at = {
-            let u = str_field(m, "updatedAt");
-            if u.is_empty() { created_at.clone() } else { u }
-        };
-        let variant_id = m.get("variantId").and_then(|v| v.as_str()).map(ToString::to_string);
-        conn.execute(
-            "INSERT INTO stock_movements (id, product_id, variant_id, change_qty, previous_stock, new_stock,
-                reason, reference_id, note, created_at, updated_at, sync_status)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'synced')
-             ON CONFLICT(id) DO NOTHING",
-            params![
-                id,
-                str_field(m, "productId"),
-                variant_id,
-                f64_field(m, "changeQty"),
-                f64_field(m, "previousStock"),
-                f64_field(m, "newStock"),
-                str_field(m, "reason"),
-                str_field(m, "referenceId"),
-                str_field(m, "note"),
-                created_at,
-                updated_at,
-            ],
-        )?;
-        applied += 1;
+        "sale" => {
+            for r in refs.iter().filter(|r| !r.is_empty()) {
+                // A bill voided here is deleted in the cloud on purpose; keep it locally.
+                n += conn.execute("DELETE FROM sales_records WHERE (id = ?1 OR server_id = ?1) AND is_voided = 0", [r])?;
+            }
+        }
+        "product" => {
+            for r in refs.iter().filter(|r| !r.is_empty()) {
+                let ids: Vec<String> = {
+                    let mut stmt = conn.prepare("SELECT id FROM products WHERE id = ?1 OR server_id = ?1")?;
+                    let v = stmt.query_map([r], |row| row.get(0))?.collect::<Result<_, _>>()?;
+                    v
+                };
+                for id in ids {
+                    let sold: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sales_records s, json_each(s.items_json) j
+                                        WHERE json_extract(j.value, '$.productId') = ?1)",
+                        [&id],
+                        |row| row.get(0),
+                    )?;
+                    if sold {
+                        n += conn.execute(
+                            "UPDATE products SET is_deleted = 1, is_active = 0, sync_status = 'synced' WHERE id = ?1",
+                            [&id],
+                        )?;
+                    } else {
+                        conn.execute("DELETE FROM stock_movements WHERE product_id = ?1", [&id])?;
+                        n += conn.execute("DELETE FROM products WHERE id = ?1", [&id])?;
+                    }
+                }
+            }
+        }
+        "khata" | "table" | "heldOrder" => {
+            let table = match d.entity.as_str() {
+                "khata" => "khata_entries",
+                "table" => "dining_tables",
+                _ => "held_orders",
+            };
+            for r in refs.iter().filter(|r| !r.is_empty()) {
+                n += conn.execute(&format!("DELETE FROM {table} WHERE id = ?1 OR server_id = ?1"), [r])?;
+            }
+        }
+        _ => {}
     }
+    Ok(n)
+}
 
-    Ok(applied)
+/* ---------------------------------------------------------------- misc */
+
+/// Rows waiting to go up (status-bar badge).
+pub fn count_pending(conn: &Connection) -> AppResult<i64> {
+    Ok(conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM products WHERE sync_status = 'dirty')
+              + (SELECT COUNT(*) FROM sales_records WHERE sync_status = 'dirty')
+              + (SELECT COUNT(*) FROM khata_entries WHERE sync_status = 'dirty')
+              + (SELECT COUNT(*) FROM dining_tables WHERE sync_status = 'dirty')
+              + (SELECT COUNT(*) FROM held_orders WHERE sync_status = 'dirty')
+              + (SELECT COUNT(*) FROM stock_movements WHERE sync_status = 'dirty')
+              + (SELECT COUNT(*) FROM categories WHERE sync_status IN ('dirty', 'deleted'))
+              + (SELECT COUNT(*) FROM subcategories WHERE sync_status IN ('dirty', 'deleted'))
+              + (SELECT COUNT(*) FROM shop_profile WHERE sync_status = 'dirty')
+              + (SELECT COUNT(*) FROM sync_tombstones)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Push everything again on the next sync (e.g. "Upload all my data").
+/// Stock history stays local: products go up with their current stock.
+pub fn mark_all_dirty(conn: &Connection) -> AppResult<()> {
+    conn.execute_batch(
+        "UPDATE products SET sync_status = 'dirty', server_id = '' WHERE is_deleted = 0;
+         UPDATE product_variants SET server_id = '';
+         UPDATE sales_records SET sync_status = 'dirty' WHERE is_voided = 0;
+         UPDATE khata_entries SET sync_status = 'dirty';
+         UPDATE dining_tables SET sync_status = 'dirty';
+         UPDATE held_orders SET sync_status = 'dirty';
+         UPDATE categories SET sync_status = 'dirty' WHERE is_deleted = 0;
+         UPDATE subcategories SET sync_status = 'dirty' WHERE is_deleted = 0;
+         UPDATE shop_profile SET sync_status = 'dirty';
+         UPDATE stock_movements SET sync_status = 'synced';",
+    )?;
+    Ok(())
+}
+
+/// Removes all business data (another account signs in on this computer).
+/// Printers and app settings other than sync/auth state are kept.
+pub fn wipe_business_data(conn: &Connection) -> AppResult<()> {
+    conn.execute_batch(
+        "DELETE FROM product_variants;
+         DELETE FROM products;
+         DELETE FROM stock_movements;
+         DELETE FROM sales_records;
+         DELETE FROM khata_entries;
+         DELETE FROM dining_tables;
+         DELETE FROM held_orders;
+         DELETE FROM customers;
+         DELETE FROM subcategories;
+         DELETE FROM categories;
+         DELETE FROM shop_profile;
+         DELETE FROM sync_tombstones;
+         DELETE FROM sync_queue;
+         DELETE FROM app_settings WHERE key LIKE 'sync.%';",
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::products::{adjust_stock, get_product, tests::tea, upsert_product};
     use crate::db::Db;
+    use crate::models::{CartItemInput, CheckoutInput, StockAdjustment};
 
     #[test]
-    fn apply_sync_pull_restores_and_respects_last_write_wins() {
+    fn new_product_goes_up_with_base_stock_and_its_movements() {
         let db = Db::open_in_memory().unwrap();
         let conn = db.conn().unwrap();
-        let payload = SyncPullPayload {
-            products: vec![serde_json::json!({
-                "id": "p-cloud-1",
-                "name": "Cloud Coffee",
-                "price": 50.0,
-                "category": "Beverages",
-                "updatedAt": "2026-12-18T10:00:00Z"
-            })],
-            customers: vec![serde_json::json!({
-                "id": "c-cloud-1",
-                "name": "Rahul",
-                "phone": "9999988888",
-                "dueBalance": 120.0,
-                "updatedAt": "2026-12-18T10:00:00Z"
-            })],
-            sales: vec![],
-            categories: vec![],
-            ..Default::default()
-        };
-        let n = apply_sync_pull(&conn, &payload).unwrap();
-        assert_eq!(n, 2);
-        // Pulling must not re-enqueue items into sync_queue.
-        assert_eq!(count_pending_sync(&conn).unwrap(), 0);
-
-        // Older remote update must not overwrite newer local record.
-        let older = SyncPullPayload {
-            products: vec![serde_json::json!({
-                "id": "p-cloud-1",
-                "name": "Stale Name",
-                "price": 10.0,
-                "updatedAt": "2026-12-17T10:00:00Z"
-            })],
-            ..Default::default()
-        };
-        assert_eq!(apply_sync_pull(&conn, &older).unwrap(), 0);
-        let name: String = conn
-            .query_row("SELECT name FROM products WHERE id = 'p-cloud-1'", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(name, "Cloud Coffee");
-    }
-
-    #[test]
-    fn subcategory_stock_and_credit_edits_enqueue_all_related_entities() {
-        use crate::db::{categories, customers, products, sales};
-        use crate::models::{CartItemInput, CheckoutInput, Discount, ProductInput};
-        use chrono::{Local, TimeZone};
-
-        let db = Db::open_in_memory().unwrap();
-        let conn = db.conn().unwrap();
-
-        // 1) Category + Subcategory upsert & delete enqueue parent category
-        let cat = categories::upsert_category(&conn, None, "Drinks", None, None).unwrap();
-        let sub = categories::upsert_subcategory(&conn, None, &cat.id, "Hot Drinks", None).unwrap();
-        let q = list_sync_queue(&conn, 50).unwrap();
-        let cat_item = q.iter().find(|i| i.entity_type == "category" && i.entity_id == cat.id).unwrap();
-        assert!(cat_item.payload_json.contains("Hot Drinks"));
-        mark_queue_items_synced(&conn, &[cat_item.id.clone()]).unwrap();
-
-        categories::delete_subcategory(&conn, &sub.id).unwrap();
-        let q2 = list_sync_queue(&conn, 50).unwrap();
-        let cat_item2 = q2.iter().find(|i| i.entity_type == "category" && i.entity_id == cat.id).unwrap();
-        assert!(!cat_item2.payload_json.contains("Hot Drinks"));
-        mark_queue_items_synced(&conn, &q2.iter().map(|i| i.id.clone()).collect::<Vec<_>>()).unwrap();
-
-        // 2) Tracked product + credit sale enqueues sale, stock_movement, updated product stock, and customer
-        let prod = products::upsert_product(
+        let p = upsert_product(&conn, &tea(10.0)).unwrap();
+        crate::db::sales::create_sale(
             &conn,
-            &ProductInput {
-                name: "Chai".into(),
-                price: 30.0,
-                track_inventory: true,
-                stock_qty: 10.0,
+            &CheckoutInput {
+                items: vec![CartItemInput { product_id: Some(p.id.clone()), name: "Masala Chai".into(), quantity: 3, unit_price: 30.0, ..Default::default() }],
                 ..Default::default()
             },
         )
         .unwrap();
-        let q_prod = list_sync_queue(&conn, 50).unwrap();
-        mark_queue_items_synced(&conn, &q_prod.iter().map(|i| i.id.clone()).collect::<Vec<_>>()).unwrap();
-
-        let now = Local.with_ymd_and_hms(2026, 12, 24, 10, 0, 0).unwrap();
-        let sale1 = sales::create_sale_at(
-            &conn,
-            &CheckoutInput {
-                items: vec![CartItemInput {
-                    product_id: Some(prod.id.clone()),
-                    variant_id: None,
-                    name: "Chai".into(),
-                    variant_name: None,
-                    category: String::new(),
-                    sub_category: String::new(),
-                    quantity: 2,
-                    unit_price: 30.0,
-                }],
-                discount: Discount::default(),
-                payment_method: "credit".into(),
-                paid_amount: None,
-                allow_oversell: false,
-                customer_name: "Asha".into(),
-                customer_phone: "9876500001".into(),
-            },
-            now,
-        )
-        .unwrap();
-        let q_sale = list_sync_queue(&conn, 50).unwrap();
-        assert!(q_sale.iter().any(|i| i.entity_type == "sale" && i.entity_id == sale1.id));
-        assert!(q_sale.iter().any(|i| i.entity_type == "stock_movement"));
-        assert!(q_sale.iter().any(|i| i.entity_type == "customer" && i.entity_id == sale1.customer_id));
-        let updated_prod_item = q_sale
-            .iter()
-            .find(|i| i.entity_type == "product" && i.entity_id == prod.id)
-            .unwrap();
-        let parsed_prod: serde_json::Value = serde_json::from_str(&updated_prod_item.payload_json).unwrap();
-        assert_eq!(parsed_prod["stockQty"].as_f64().unwrap(), 8.0);
-        mark_queue_items_synced(&conn, &q_sale.iter().map(|i| i.id.clone()).collect::<Vec<_>>()).unwrap();
-
-        // 3) Receiving customer payment enqueues both settled sale and updated customer
-        customers::receive_customer_payment(&conn, "Asha", "9876500001", 60.0).unwrap();
-        let q_pay = list_sync_queue(&conn, 50).unwrap();
-        assert!(q_pay.iter().any(|i| i.entity_type == "sale" && i.entity_id == sale1.id));
-        let cust_pay_item = q_pay
-            .iter()
-            .find(|i| i.entity_type == "customer" && i.entity_id == sale1.customer_id)
-            .unwrap();
-        let parsed_cust: serde_json::Value = serde_json::from_str(&cust_pay_item.payload_json).unwrap();
-        assert_eq!(parsed_cust["dueBalance"].as_f64().unwrap(), 0.0);
-        mark_queue_items_synced(&conn, &q_pay.iter().map(|i| i.id.clone()).collect::<Vec<_>>()).unwrap();
-
-        // 4) Switching a credit sale to cash via update_sale_payment updates & enqueues customer
-        let sale2 = sales::create_sale_at(
-            &conn,
-            &CheckoutInput {
-                items: vec![CartItemInput {
-                    product_id: Some(prod.id.clone()),
-                    variant_id: None,
-                    name: "Chai".into(),
-                    variant_name: None,
-                    category: String::new(),
-                    sub_category: String::new(),
-                    quantity: 1,
-                    unit_price: 30.0,
-                }],
-                discount: Discount::default(),
-                payment_method: "credit".into(),
-                paid_amount: None,
-                allow_oversell: false,
-                customer_name: "Asha".into(),
-                customer_phone: "9876500001".into(),
-            },
-            now,
-        )
-        .unwrap();
-        let q_s2 = list_sync_queue(&conn, 50).unwrap();
-        mark_queue_items_synced(&conn, &q_s2.iter().map(|i| i.id.clone()).collect::<Vec<_>>()).unwrap();
-
-        sales::update_sale_payment(&conn, &sale2.id, "cash").unwrap();
-        let q_upd = list_sync_queue(&conn, 50).unwrap();
-        assert!(q_upd.iter().any(|i| i.entity_type == "sale" && i.entity_id == sale2.id));
-        let cust_upd_item = q_upd
-            .iter()
-            .find(|i| i.entity_type == "customer" && i.entity_id == sale2.customer_id)
-            .unwrap();
-        let parsed_cust2: serde_json::Value = serde_json::from_str(&cust_upd_item.payload_json).unwrap();
-        assert_eq!(parsed_cust2["dueBalance"].as_f64().unwrap(), 0.0);
+        let out = collect_outbox(&conn, 100).unwrap();
+        assert_eq!(out.products.len(), 1);
+        // 10 opening + (−3 sale) are both unpushed movements → base 0, deltas bring it to 7.
+        assert_eq!(out.products[0].base_stock, 0.0);
+        assert_eq!(out.stock_movements.iter().map(|m| m.change_qty).sum::<f64>(), 7.0);
+        assert_eq!(out.sales.len(), 1);
     }
 
     #[test]
-    fn full_backup_and_restore_roundtrip_across_all_modules() {
-        use crate::db::{categories, products, sales, shop};
-        use crate::models::{CartItemInput, CheckoutInput, Discount, ProductInput, SalesFilter, ShopProfile};
-        use chrono::{Local, TimeZone};
+    fn mark_pushed_only_cleans_rows_unchanged_since_collect() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+        let p = upsert_product(&conn, &tea(1.0)).unwrap();
+        let out = collect_outbox(&conn, 100).unwrap();
+        let stale = (p.id.clone(), "1999-01-01T00:00:00+05:30".to_string());
+        mark_pushed(&conn, &PushedAck { products: vec![stale], ..Default::default() }).unwrap();
+        assert_eq!(collect_outbox(&conn, 100).unwrap().products.len(), 1, "edited meanwhile → stays dirty");
+        let fresh = (p.id.clone(), out.products[0].product.updated_at.clone());
+        let movs = out.stock_movements.iter().map(|m| m.id.clone()).collect();
+        mark_pushed(&conn, &PushedAck { products: vec![fresh], stock_movements: movs, ..Default::default() }).unwrap();
+        assert!(collect_outbox(&conn, 100).unwrap().is_empty());
+        assert_eq!(count_pending(&conn).unwrap(), 0);
+    }
 
-        let src_db = Db::open_in_memory().unwrap();
-        let src = src_db.conn().unwrap();
-
-        let mut profile = ShopProfile::default();
-        profile.name = "My Cloud Cafe".into();
-        shop::save_shop_profile(&src, &profile).unwrap();
-        let cat = categories::upsert_category(&src, None, "Snacks", None, None).unwrap();
-        categories::upsert_subcategory(&src, None, &cat.id, "Hot", None).unwrap();
-        let prod = products::upsert_product(
-            &src,
-            &ProductInput {
-                name: "Samosa".into(),
-                price: 20.0,
-                category: "Snacks".into(),
-                track_inventory: true,
-                stock_qty: 25.0,
+    #[test]
+    fn pulled_stock_keeps_unpushed_local_deltas() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+        let p = upsert_product(&conn, &tea(10.0)).unwrap();
+        let out = collect_outbox(&conn, 100).unwrap();
+        mark_pushed(
+            &conn,
+            &PushedAck {
+                products: vec![(p.id.clone(), out.products[0].product.updated_at.clone())],
+                stock_movements: out.stock_movements.iter().map(|m| m.id.clone()).collect(),
                 ..Default::default()
             },
         )
         .unwrap();
-        let now = Local.with_ymd_and_hms(2026, 12, 24, 10, 30, 0).unwrap();
-        sales::create_sale_at(
-            &src,
-            &CheckoutInput {
-                items: vec![CartItemInput {
-                    product_id: Some(prod.id.clone()),
-                    variant_id: None,
-                    name: "Samosa".into(),
-                    variant_name: None,
-                    category: "Snacks".into(),
-                    sub_category: String::new(),
-                    quantity: 3,
-                    unit_price: 20.0,
-                }],
-                discount: Discount::default(),
-                payment_method: "upi".into(),
-                paid_amount: None,
-                allow_oversell: false,
-                customer_name: "Vikram".into(),
-                customer_phone: "9876543210".into(),
-            },
-            now,
+        // Local sale of 2 not pushed yet; meanwhile another device sold 4 (cloud: 6).
+        adjust_stock(&conn, &StockAdjustment { product_id: p.id.clone(), variant_id: None, change_qty: -2.0, reason: "damage".into(), note: String::new() }).unwrap();
+        let mut cloud = get_product(&conn, &p.id).unwrap();
+        cloud.stock_qty = 6.0;
+        cloud.server_id = "65f000000000000000000001".into();
+        let r = apply_inbox(&conn, &SyncInbox { products: vec![cloud], ..Default::default() }).unwrap();
+        assert_eq!(r.applied, 1);
+        let local = get_product(&conn, &p.id).unwrap();
+        assert_eq!(local.stock_qty, 4.0, "cloud 6 + local unpushed −2");
+        assert_eq!(local.server_id, "65f000000000000000000001");
+    }
+
+    #[test]
+    fn dirty_rows_win_and_tombstones_block_resurrection() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+        let p = upsert_product(&conn, &tea(1.0)).unwrap();
+        let mut cloud = get_product(&conn, &p.id).unwrap();
+        cloud.name = "Renamed elsewhere".into();
+        let r = apply_inbox(&conn, &SyncInbox { products: vec![cloud.clone()], ..Default::default() }).unwrap();
+        assert_eq!(r.kept_local, 1);
+        assert_eq!(get_product(&conn, &p.id).unwrap().name, "Masala Chai");
+
+        crate::db::products::delete_products(&conn, &[p.id.clone()]).unwrap();
+        apply_inbox(&conn, &SyncInbox { products: vec![cloud], ..Default::default() }).unwrap();
+        assert!(get_product(&conn, &p.id).is_err(), "deleted here, not re-created by an old pull");
+        assert_eq!(collect_outbox(&conn, 10).unwrap().deleted, vec![Tombstone { entity: "product".into(), reference: p.id.clone() }]);
+    }
+
+    #[test]
+    fn clear_sales_wildcard_keeps_unpushed_sales() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+        let sale = |conn: &Connection| {
+            crate::db::sales::create_sale(
+                conn,
+                &CheckoutInput { items: vec![CartItemInput { name: "Tea".into(), quantity: 1, unit_price: 10.0, ..Default::default() }], ..Default::default() },
+            )
+            .unwrap()
+        };
+        let a = sale(&conn);
+        conn.execute("UPDATE sales_records SET sync_status = 'synced' WHERE id = ?1", [&a.id]).unwrap();
+        let b = sale(&conn);
+        let r = apply_inbox(
+            &conn,
+            &SyncInbox { deleted: vec![InDeleted { entity: "sale".into(), id: "*".into(), client_id: None, deleted_at: "2999-01-01T00:00:00Z".into() }], ..Default::default() },
         )
         .unwrap();
+        assert_eq!(r.deleted, 1);
+        assert!(crate::db::sales::get_sale(&conn, &a.id).is_err());
+        assert!(crate::db::sales::get_sale(&conn, &b.id).is_ok());
+    }
 
-        mark_all_dirty(&src).unwrap();
-        let queue = list_sync_queue(&src, 100).unwrap();
-
-        let mut payload = SyncPullPayload::default();
-        for item in &queue {
-            let v: serde_json::Value = serde_json::from_str(&item.payload_json).unwrap();
-            match item.entity_type.as_str() {
-                "product" => payload.products.push(v),
-                "customer" => payload.customers.push(v),
-                "sale" => payload.sales.push(v),
-                "category" => payload.categories.push(v),
-                "stock_movement" => payload.stock_movements.push(v),
-                "shop" => payload.shop = Some(v),
-                _ => {}
-            }
-        }
-
-        // Restore into a fresh empty PC database
-        let dst_db = Db::open_in_memory().unwrap();
-        let dst = dst_db.conn().unwrap();
-        let applied = apply_sync_pull(&dst, &payload).unwrap();
-        assert!(applied >= 5);
-        assert_eq!(count_pending_sync(&dst).unwrap(), 0);
-        assert_eq!(shop::get_shop_profile(&dst).unwrap().name, "My Cloud Cafe");
-        assert_eq!(products::get_product(&dst, &prod.id).unwrap().stock_qty, 22.0);
-        assert_eq!(categories::list_category_records(&dst).unwrap()[0].subcategories.len(), 1);
-        assert_eq!(sales::list_sales(&dst, &SalesFilter::default()).unwrap().len(), 1);
+    #[test]
+    fn renamed_sale_updates_bill_and_khata() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+        let s = crate::db::sales::create_sale(
+            &conn,
+            &CheckoutInput {
+                items: vec![CartItemInput { name: "Tea".into(), quantity: 2, unit_price: 10.0, ..Default::default() }],
+                customer_name: "Ravi".into(),
+                payment_method: "Credit / Due".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        mark_pushed(&conn, &PushedAck { renamed_sales: vec![SaleRename { id: s.id.clone(), bill_number: format!("{}-2", s.bill_number) }], ..Default::default() }).unwrap();
+        assert_eq!(crate::db::sales::get_sale(&conn, &s.id).unwrap().bill_number, format!("{}-2", s.bill_number));
+        let k = crate::db::khata::get_entry(&conn, &format!("khata_{}", s.id)).unwrap().unwrap();
+        assert_eq!(k.bill_number, format!("{}-2", s.bill_number));
     }
 }

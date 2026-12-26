@@ -1,7 +1,10 @@
 // Mirrors src-tauri/src/models.rs (serde camelCase). Keep in sync.
 
 export type PaperWidth = "58mm" | "80mm";
-export type PaymentMethod = "cash" | "card" | "upi" | "credit";
+/** Printigo payment modes (same strings as mobile and the backend). */
+export type PaymentMethod = "Cash" | "Card" | "UPI / QR" | "Split" | "Credit / Due";
+export type OrderChannel = "direct" | "takeaway" | "swiggy" | "zomato";
+export type ReceiptTemplate = "modern" | "classic" | "cafe";
 export type ConnectionType = "tcp" | "serial" | "system" | "bluetooth" | "os";
 
 export interface ShopProfile {
@@ -27,6 +30,31 @@ export interface ShopProfile {
   businessType?: string;
   logoBase64?: string;
   updatedAt?: string;
+  // Printigo mobile parity
+  fssaiNumber: string;
+  upiId: string;
+  socialHandle: string;
+  kitchenSlipMode: "combined" | "separate";
+  showUpiQrCode: boolean;
+  showBillBarcode: boolean;
+  showGstDetails: boolean;
+  showCustomerInfo: boolean;
+  showStoreLogo: boolean;
+  showStoreName: boolean;
+  receiptTemplate: ReceiptTemplate;
+  countryCode: string;
+  dialCode: string;
+  printerCurrencySymbol: string;
+  taxIdLabel: string;
+  splitGstCgstSgst: boolean;
+  useLocalTimezone: boolean;
+  /** true (default): packaging is not taxed. */
+  chargesTaxExcluded: boolean;
+  packagingCharge: number;
+  defaultCustomerName: string;
+  swiggyEnabled: boolean;
+  zomatoEnabled: boolean;
+  urbanPiperLocationId: string;
 }
 
 export interface ProductVariant {
@@ -39,6 +67,7 @@ export interface ProductVariant {
   costPrice: number;
   stockQty: number;
   lowStockThreshold: number;
+  serverId?: string;
 }
 
 export interface Product {
@@ -60,6 +89,11 @@ export interface Product {
   variants: ProductVariant[];
   createdAt: string;
   updatedAt: string;
+  mrp?: number | null;
+  /** PERCENT 0..100; null = shop rate. */
+  taxRate?: number | null;
+  imageUrl?: string;
+  serverId?: string;
 }
 
 export interface VariantInput {
@@ -90,6 +124,10 @@ export interface ProductInput {
   lowStockThreshold: number;
   isActive: boolean;
   variants: VariantInput[];
+  mrp?: number | null;
+  /** PERCENT 0..100; null = shop rate. */
+  taxRate?: number | null;
+  imageUrl?: string;
 }
 
 export interface CodeMatch {
@@ -123,6 +161,9 @@ export interface SaleItem {
   unitPrice: number;
   costPrice: number;
   lineTotal: number;
+  /** PERCENT applied to this line; null = bill rate. */
+  taxRate?: number | null;
+  notes?: string | null;
 }
 
 export interface ShopSnapshot {
@@ -134,6 +175,25 @@ export interface ShopSnapshot {
   currencySymbol: string;
   hideStoreNameWithLogo: boolean;
   showOrderTokenSlip: boolean;
+  taxIdLabel?: string;
+  fssaiNumber?: string;
+  upiId?: string;
+  socialHandle?: string;
+  printerCurrencySymbol?: string;
+  receiptTemplate?: string;
+  kitchenSlipMode?: string;
+  showUpiQrCode?: boolean;
+  showBillBarcode?: boolean;
+  showGstDetails?: boolean;
+  showCustomerInfo?: boolean;
+  showStoreLogo?: boolean;
+  showStoreName?: boolean;
+  splitGstCgstSgst?: boolean;
+}
+
+export interface SplitPayment {
+  mode: PaymentMethod | string;
+  amount: number;
 }
 
 export interface SaleRecord {
@@ -153,8 +213,19 @@ export interface SaleRecord {
   totalAmount: number;
   paidAmount?: number;
   customerId?: string;
-  paymentMethod: PaymentMethod;
+  paymentMethod: PaymentMethod | string;
   shop: ShopSnapshot;
+  discountKind?: DiscountKind;
+  discountValue?: number;
+  packagingCharge?: number;
+  splitPayments?: SplitPayment[];
+  khataDueAmount?: number;
+  tableOrToken?: string;
+  orderChannel?: OrderChannel | string;
+  externalOrderId?: string;
+  isVoided?: boolean;
+  serverId?: string;
+  updatedAt?: string;
 }
 
 export type DiscountKind = "flat" | "percent";
@@ -172,6 +243,9 @@ export interface CartItemInput {
   subCategory: string;
   quantity: number;
   unitPrice: number;
+  /** PERCENT override; null = product rate → shop rate. */
+  taxRate?: number | null;
+  notes?: string | null;
 }
 
 export interface CheckoutInput {
@@ -182,12 +256,19 @@ export interface CheckoutInput {
   paymentMethod: PaymentMethod;
   paidAmount?: number;
   allowOversell: boolean;
+  splitPayments?: SplitPayment[];
+  packagingCharge?: number;
+  orderChannel?: OrderChannel;
+  tableOrToken?: string | null;
+  externalOrderId?: string | null;
+  /** Number reserved by an open table / held bill. */
+  billNumber?: string | null;
 }
 
 export interface SettlementResult {
-  settledBills: number;
+  entryId: string;
   amountApplied: number;
-  remainingUnapplied: number;
+  dueAfter: number;
 }
 
 export interface SalesFilter {
@@ -196,6 +277,155 @@ export interface SalesFilter {
   search?: string | null;
   paymentMethod?: string | null;
   limit?: number | null;
+  orderChannel?: string | null;
+  includeVoided?: boolean;
+}
+
+/* ------------------------------------------------------------ khata */
+
+export interface KhataEntry {
+  id: string;
+  customerKey: string;
+  customerName: string;
+  customerPhone: string;
+  type: "debit" | "credit";
+  amount: number;
+  note: string;
+  billNumber: string;
+  date: string;
+  updatedAt: string;
+}
+
+export interface KhataInput {
+  id?: string | null;
+  customerName: string;
+  customerPhone: string;
+  type: "debit" | "credit";
+  amount: number;
+  note?: string;
+  billNumber?: string;
+  date?: string;
+}
+
+export interface KhataSummary {
+  customerKey: string;
+  customerName: string;
+  customerPhone: string;
+  totalDebit: number;
+  totalCredit: number;
+  dueBalance: number;
+  entryCount: number;
+  lastTransactionDate: string;
+}
+
+export interface CustomerLedger {
+  id: string;
+  name: string;
+  phone: string;
+  email: string;
+  address: string;
+  notes: string;
+  dueBalance: number;
+  totalSpent: number;
+  visitCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/* ------------------------------------------------- tables & held orders */
+
+/** Mobile `Bill` map, stored verbatim (item taxRate is a DECIMAL here). */
+export type MobileBillMap = Record<string, unknown>;
+
+export interface DiningTable {
+  id: string;
+  name: string;
+  section: string;
+  seats: number;
+  sortOrder: number;
+  status: "available" | "occupied" | "billPrinted";
+  activeBill: MobileBillMap | null;
+  printedKotQuantities: Record<string, number>;
+  kotCount: number;
+  occupiedAt: string | null;
+  note: string;
+  updatedAt: string;
+}
+
+export interface HeldOrder {
+  id: string;
+  tag: string;
+  note: string;
+  bill: MobileBillMap;
+  itemCount: number;
+  estimatedTotal: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/* ---------------------------------------------------------------- sync */
+
+export interface Tombstone {
+  entity: "product" | "sale" | "khata" | "table" | "heldOrder";
+  ref: string;
+}
+
+export interface OutProduct extends Product {
+  baseStock: number;
+  variantBaseStock: Record<string, number>;
+}
+
+export interface OutCategory {
+  id: string;
+  name: string;
+  categoryName: string | null;
+  deleted: boolean;
+  updatedAt: string;
+}
+
+export interface SyncOutbox {
+  products: OutProduct[];
+  sales: SaleRecord[];
+  khata: KhataEntry[];
+  tables: DiningTable[];
+  heldOrders: HeldOrder[];
+  stockMovements: StockMovement[];
+  categories: OutCategory[];
+  shop: ShopProfile | null;
+  deleted: Tombstone[];
+}
+
+/** `[localId, updatedAt]` pairs the cloud accepted. */
+export type AckRow = [string, string];
+
+export interface PushedAck {
+  products?: AckRow[];
+  sales?: AckRow[];
+  khata?: AckRow[];
+  tables?: AckRow[];
+  heldOrders?: AckRow[];
+  stockMovements?: string[];
+  categories?: AckRow[];
+  shopUpdatedAt?: string | null;
+  deleted?: Tombstone[];
+  renamedSales?: { id: string; billNumber: string }[];
+}
+
+export interface SyncInbox {
+  products?: Product[];
+  sales?: SaleRecord[];
+  khata?: KhataEntry[];
+  tables?: DiningTable[];
+  heldOrders?: HeldOrder[];
+  categories?: { name: string; categoryName?: string | null; deleted?: boolean }[];
+  shop?: ShopProfile | null;
+  deleted?: { entity: string; id: string; clientId?: string | null; deletedAt?: string }[];
+}
+
+export interface ApplyResult {
+  applied: number;
+  keptLocal: number;
+  deleted: number;
 }
 
 export interface PrinterConfig {
@@ -261,14 +491,4 @@ export interface CategoryRecord {
 export interface ImportedImageBundle {
   relPath: string;
   imageBase64: string;
-}
-
-export interface SyncQueueItem {
-  id: string;
-  entityType: string;
-  entityId: string;
-  action: "upsert" | "delete" | string;
-  payloadJson: string;
-  retryCount: number;
-  createdAt: string;
 }

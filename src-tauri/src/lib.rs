@@ -17,6 +17,50 @@ use tauri_plugin_log::{RotationStrategy, Target, TargetKind};
 
 use commands::AppState;
 
+const DB_FILE: &str = "printigo_pos.db";
+/// Bundle identifier and database name used before the Printigo rebrand.
+const LEGACY_IDENTIFIER: &str = "com.codehabit.receiptprinter";
+const LEGACY_DB_FILE: &str = "receipt_pos.db";
+
+/// One-time move of a ReceiptPrint install's data (database + images) into the
+/// Printigo data folder. Runs only while the new folder has no database yet;
+/// the old folder is left untouched as a fallback.
+fn migrate_legacy_data_dir(data_dir: &std::path::Path) {
+    if data_dir.join(DB_FILE).exists() {
+        return;
+    }
+    let Some(legacy) = data_dir.parent().map(|p| p.join(LEGACY_IDENTIFIER)) else { return };
+    if !legacy.join(LEGACY_DB_FILE).exists() {
+        return;
+    }
+    match copy_dir(&legacy, data_dir) {
+        Ok(()) => {
+            for suffix in ["", "-wal", "-shm"] {
+                let from = data_dir.join(format!("{LEGACY_DB_FILE}{suffix}"));
+                if from.exists() {
+                    let _ = std::fs::rename(&from, data_dir.join(format!("{DB_FILE}{suffix}")));
+                }
+            }
+            log::info!("Migrated ReceiptPrint data from {}", legacy.display());
+        }
+        Err(e) => log::error!("Could not migrate ReceiptPrint data from {}: {e}", legacy.display()),
+    }
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else if !target.exists() {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -24,7 +68,7 @@ pub fn run() {
             tauri_plugin_log::Builder::new()
                 .targets([
                     Target::new(TargetKind::Stdout),
-                    Target::new(TargetKind::LogDir { file_name: Some("receipt-print".into()) }),
+                    Target::new(TargetKind::LogDir { file_name: Some("printigo".into()) }),
                 ])
                 .level(log::LevelFilter::Info)
                 .max_file_size(2_000_000)
@@ -36,7 +80,8 @@ pub fn run() {
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
-            let db_path = data_dir.join("receipt_pos.db");
+            migrate_legacy_data_dir(&data_dir);
+            let db_path = data_dir.join(DB_FILE);
             let db = db::Db::open(&db_path).map_err(|e| {
                 log::error!("Failed to open database at {}: {e}", db_path.display());
                 Box::<dyn std::error::Error>::from(e.to_string())
@@ -65,6 +110,20 @@ pub fn run() {
             commands::list_sales,
             commands::get_sale,
             commands::update_sale_payment,
+            commands::void_sale,
+            commands::delete_sales,
+            commands::peek_bill_number,
+            commands::list_khata_summaries,
+            commands::list_khata_entries,
+            commands::save_khata_entry,
+            commands::delete_khata_entry,
+            commands::list_tables,
+            commands::save_table,
+            commands::delete_table,
+            commands::reorder_tables,
+            commands::list_held_orders,
+            commands::hold_order,
+            commands::remove_held_order,
             commands::list_printers,
             commands::save_printer,
             commands::delete_printer,
@@ -80,11 +139,12 @@ pub fn run() {
             commands::set_setting,
             commands::get_settings_batch,
             commands::set_settings_batch,
-            commands::list_sync_queue,
+            commands::sync_collect_outbox,
+            commands::sync_mark_pushed,
+            commands::sync_apply_inbox,
             commands::count_pending_sync,
-            commands::mark_queue_items_synced,
             commands::mark_all_dirty,
-            commands::apply_sync_pull,
+            commands::wipe_business_data,
             commands::list_category_records,
             commands::upsert_category,
             commands::delete_category,
@@ -101,6 +161,8 @@ pub fn run() {
             commands::save_statement_pdf,
             commands::save_dues_report_pdf,
             commands::save_sales_statement_pdf,
+            commands::save_download,
+            commands::print_kot,
             commands::start_oauth_listener,
             commands::is_mac_app_store,
             commands::storekit_fetch_product,
@@ -108,5 +170,5 @@ pub fn run() {
             commands::storekit_restore,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running ReceiptPrint - POS");
+        .expect("error while running Printigo");
 }
